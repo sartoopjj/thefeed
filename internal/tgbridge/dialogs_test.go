@@ -700,3 +700,20 @@ func TestMessageCarriesEditDate(t *testing.T) {
 		t.Fatalf("unedited message reports edit date %d", plain.EditDate)
 	}
 }
+
+func TestDialogPeerCarriesSelf(t *testing.T) {
+	res := &tg.MessagesDialogs{
+		Dialogs: []tg.DialogClass{
+			&tg.Dialog{Peer: &tg.PeerUser{UserID: 1}},
+			&tg.Dialog{Peer: &tg.PeerUser{UserID: 2}},
+		},
+		Users: []tg.UserClass{
+			&tg.User{ID: 1, FirstName: "Ada", Self: true},
+			&tg.User{ID: 2, FirstName: "Ada"},
+		},
+	}
+	rows := dialogsFrom(res, NotifyDefaults{})
+	if len(rows) != 2 || !rows[0].Peer.Self || rows[1].Peer.Self {
+		t.Fatalf("expected only the first dialog to be self: %+v", rows)
+	}
+}

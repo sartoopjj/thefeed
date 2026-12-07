@@ -36,7 +36,7 @@ function harness(peer, msgs, answer, fetchedTarget) {
     'telRender', 'telWhenIdle', 'telOp', 'telCall', 'telTouchPreview', 'telMergeMessages', 'telDialogFor', 'telEsc',
     'telAttrQ', 'telAvatar', 'telSafeText', 'icon', 'hydrateIcons', 'showToast', 'document', 'seen', 'jsStr',
     fn('telFindMsg') + fn('telProtected') + fn('telChannelBased') + fn('telCanDelete') + fn('telMsgMenu') + fn('telHasMsgMenu') +
-    fn('telForwardTargets') + fn('telForwardListHTML') + fn('telFwdOption') + fn('telStartForward') +
+    fn('telPeerTitle') + fn('telPeerAvatar') + fn('telForwardTargets') + fn('telForwardListHTML') + fn('telFwdOption') + fn('telStartForward') +
     fn('telForwardOption') + fn('telForwardFilter') + fn('telDoForward') + fn('telFwdHTML') +
     '; return { has: telHasMsgMenu, menu: telMsgMenu, start: telStartForward, opt: telForwardOption, filter: telForwardFilter, go: telDoForward, fwd: telFwdHTML, targets: telForwardTargets };',
   )(state, (k) => threads[k] || (threads[k] = { msgs: [] }), key, (h) => { seen.sheet = h; },

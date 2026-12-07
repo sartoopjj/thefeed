@@ -28,7 +28,7 @@ function profile(peer, dialog, blocked, about) {
   const asked = [];
   const run = new Function('telState', 'telT', 'telEsc', 'telAttrQ', 'telAvatar', 'telSheet', 'telDialogFor', 'telPeerKey',
     'jsStr', 'icon', 'telIsBlocked', 'telFmtCount', 'telSafeText', 'telUIDir', 'telProfileAbout',
-    ['telSheetItem', 'telMembersLine', 'telHasFullInfo', 'telHasAbout', 'telAboutWord', 'telAboutHTML', 'telPeerProfile'].map(grab).join('\n') + '\nreturn telPeerProfile;');
+    ['telPeerTitle', 'telPeerAvatar', 'telSheetItem', 'telMembersLine', 'telHasFullInfo', 'telHasAbout', 'telAboutWord', 'telAboutHTML', 'telPeerProfile'].map(grab).join('\n') + '\nreturn telPeerProfile;');
   run(telState, (k) => '[' + k + ']', esc, esc, (n, size, th) => `<avatar ${size}>`, (h) => { sheet = h; },
     () => dialog, (p) => p.kind + ':' + p.id, jsStr, (n) => `<i ${n}>`,
     (p) => !!blocked && (p.kind === 'user' || p.kind === 'bot'), (n) => String(n),

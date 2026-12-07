@@ -22,15 +22,22 @@ const eq = (name, got, want) => {
 
 // Run the real row markup out of telRenderSidebar.
 const block = src.match(/html \+= '<div class="tel-row'[\s\S]*?'<\/div>';/)[0];
+const peerHelpers = ['telPeerTitle', 'telPeerAvatar'].map(name => src.match(new RegExp('function ' + name + '\\([\\s\\S]*?\\n}'))[0]).join('\n');
 const row = (d) => new Function(
   'd', 'key', 'active', 'telAvatar', 'telFlag', 'telEsc', 'telAttrQ', 'telT',
   'telFmtWhen', 'icon', 'telPeerKey', 'telState', 'jsStr',
-  'var html = ""; ' + block + '; return html;',
+  peerHelpers + '\nvar html = ""; ' + block + '; return html;',
 )(d, 'h1', false, () => '<avatar>', s => s, s => s, s => s, k => k,
   () => '10:00', n => `<i:${n}>`, () => 'h1', { peer: null }, s => s);
 
 const muted = { peer: { kind: 'channel', id: 1, title: 'Quiet' }, muted: true, unread: 0, preview: 'p' };
 const audible = { peer: { kind: 'channel', id: 2, title: 'Loud' }, muted: false, unread: 0, preview: 'p' };
+
+const self = { peer: { kind: 'user', id: 3, title: 'Quiet', self: true } };
+eq('the self dialog uses the Saved Messages label and bookmark',
+  /tel-avatar-saved[^]*<i:bookmark>[^]*>saved_messages<\//.test(row(self)), true);
+eq('a regular dialog keeps its own avatar and title',
+  /<avatar>[^]*>Quiet<\//.test(row(muted)), true);
 
 // --- the case that was invisible ------------------------------------------
 

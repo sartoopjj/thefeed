@@ -27,6 +27,7 @@ type Peer struct {
 	AccessHash int64  `json:"accessHash,string"`
 	Title      string `json:"title"`
 	Username   string `json:"username,omitempty"`
+	Self       bool   `json:"self,omitempty"`
 	// Usernames are the other active usernames, when it holds several
 	// (collectible ones among them); Username is the main one.
 	Usernames []string `json:"usernames,omitempty"`
@@ -416,7 +417,7 @@ func peerFromUser(u *tg.User) Peer {
 	}
 	return Peer{
 		Kind: kind, ID: u.ID, AccessHash: u.AccessHash,
-		Title: title, Username: main, Usernames: more, Thumb: userThumb(u),
+		Title: title, Username: main, Usernames: more, Thumb: userThumb(u), Self: u.Self,
 	}
 }
 

@@ -855,6 +855,20 @@ html.tel-search-open #telPane .tel-msgs {
   overflow: hidden;
 }
 
+.tel-avatar-saved {
+  background: var(--accent);
+}
+
+.tel-avatar-saved > .icon {
+  width: 68%;
+  height: 68%;
+}
+
+.tel-avatar-saved > .icon svg {
+  width: 100%;
+  height: 100%;
+}
+
 /* The picture Telegram sent with the list: about forty pixels, so it is
    scaled up. Left to the browser's default it looks like a mistake; letting it
    stay soft reads as a small photo, which is what it is. */

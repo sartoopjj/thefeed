@@ -129,9 +129,9 @@ check('linkify requires an explicit http(s) scheme', !!linkRe && linkRe[1].inclu
 
   // The real call sites: escaped (or linkified, which escapes) first.
   for (const call of [
-    'telFlag(telEsc(d.peer.title || d.peer.username || key))',
+    'telFlag(telEsc(telPeerTitle(d.peer) || key))',
     "telFlag(telEsc(d.preview || ''))",
-    "telFlag(telEsc(peer.title || peer.username || ''))",
+    "telFlag(telEsc(telPeerTitle(peer)))",
     'telFlag(telEsc(telSafeText(text)))',
     'telFlag(linkify(safe))',
   ]) {

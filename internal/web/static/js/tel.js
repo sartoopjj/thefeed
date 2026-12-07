@@ -215,6 +215,16 @@ function telAvatar(name, size, thumb) {
     telEsc(disp.charAt(0).toUpperCase()) + '</span>';
 }
 
+function telPeerTitle(peer) {
+  return peer.self ? telT('saved_messages') : (peer.title || peer.username || '');
+}
+
+function telPeerAvatar(peer, size) {
+  if (!peer.self) return telAvatar(peer.title, size, peer.thumb);
+  return '<span class="tel-avatar tel-avatar-saved" aria-hidden="true" style="width:' +
+    size + 'px;height:' + size + 'px">' + icon('bookmark') + '</span>';
+}
+
 // ------------------------------------------------------------------- api -----
 
 function telPost(body) {
@@ -1629,7 +1639,7 @@ function telTabRows(key) {
   return telState.dialogs.filter(function (d) {
     if (def.kinds && def.kinds.indexOf(d.peer.kind) < 0) return false;
     if (!q) return true;
-    return (d.peer.title || '').toLowerCase().indexOf(q) >= 0 ||
+    return telPeerTitle(d.peer).toLowerCase().indexOf(q) >= 0 ||
       (d.peer.username || '').toLowerCase().indexOf(q) >= 0 ||
       (d.preview || '').toLowerCase().indexOf(q) >= 0;
   });
@@ -3058,6 +3068,7 @@ function telRenderEmailSetup() {
 // with an ellipsis, so the end is what a phone loses: the count goes first.
 // Each part is isolated so a Latin @id cannot reorder a Persian line.
 function telThreadSub(peer) {
+  if (peer.self) return '';
   if (peer.direct) return '<bdi>' + telEsc(telT('tel_direct_sub')) + '</bdi>';
   var n = telMembersLine(peer);
   var parts = ['<bdi>' + telEsc(n || telT('tel_kind_' + peer.kind)) + '</bdi>'];
@@ -3286,11 +3297,11 @@ function telRenderDialogs() {
     var active = telPeerKey(telState.peer) === key;
     html += '<div class="tel-row' + (active ? ' active' : '') +
       '" onclick="telOpenPeer(\'' + jsStr(key) + '\')">' +
-      telAvatar(d.peer.title, 44, d.peer.thumb) +
+      telPeerAvatar(d.peer, 44) +
       '<span class="tel-row-main">' +
       '<span class="tel-row-top">' +
       (d.pinned ? '<span class="tel-pin">' + icon('pinned') + '</span>' : '') +
-      '<span class="tel-row-title" dir="auto">' + telFlag(telEsc(d.peer.title || d.peer.username || key)) +
+      '<span class="tel-row-title" dir="auto">' + telFlag(telEsc(telPeerTitle(d.peer) || key)) +
       (d.peer.direct ? ' · ' + telEsc(telT('tel_direct_short')) : '') + '</span>' +
       // Muted shows on the ROW, always -- not only as the unread badge's
       // colour. A silenced channel with nothing unread has no badge to tint,
@@ -4006,9 +4017,9 @@ function telRenderPane() {
     telAttrQ(telT('tel_back')) + '">' + icon('arrowLeft') + '</button>' +
     // Tap the name for its info, as in the messenger and in Telegram.
     '<div class="tel-topbar-title tel-topbar-tap" role="button" tabindex="0" aria-label="' +
-    telAttrQ(telT('tel_info')) + '" onclick="telPeerProfile()">' + telAvatar(peer.title, 34, peer.thumb) +
+    telAttrQ(telT('tel_info')) + '" onclick="telPeerProfile()">' + telPeerAvatar(peer, 34) +
     '<span class="tel-thread-meta"><span class="tel-title" dir="auto">' +
-    telFlag(telEsc(peer.title || peer.username || '')) + '</span>' +
+    telFlag(telEsc(telPeerTitle(peer))) + '</span>' +
     '<span class="tel-thread-sub" dir="' + telUIDir() + '">' + telThreadSub(peer) + '</span></span></div>' +
     // Search is in ⋮, and the countdown is the refresh button: on a phone
     // the line under the name needs the room.
@@ -4301,7 +4312,7 @@ function telForwardListHTML(q) {
   return rows.map(function (d) {
     var key = telPeerKey(d.peer);
     return '<button class="tel-sheet-item tel-fwd-row" onclick="telDoForward(\'' + jsStr(key) + '\')">' +
-      telAvatar(d.peer.title, 32, d.peer.thumb) + ' <span dir="auto">' + telEsc(d.peer.title || '') + '</span></button>';
+      telPeerAvatar(d.peer, 32) + ' <span dir="auto">' + telEsc(telPeerTitle(d.peer)) + '</span></button>';
   }).join('');
 }
 
@@ -4842,8 +4853,8 @@ function telPeerProfile() {
   var key = telPeerKey(peer);
   var d = telDialogFor(key);
   var what = peer.direct ? telT('tel_direct_sub') : (telMembersLine(peer) || telT('tel_kind_' + peer.kind));
-  var h = '<div class="tel-invite tel-profile">' + telAvatar(peer.title, 64, peer.thumb) +
-    '<div class="tel-invite-title" dir="auto">' + telEsc(telSafeText(peer.title || peer.username || '')) + '</div>' +
+  var h = '<div class="tel-invite tel-profile">' + telPeerAvatar(peer, 64) +
+    '<div class="tel-invite-title" dir="auto">' + telEsc(telSafeText(telPeerTitle(peer))) + '</div>' +
     '<div class="tel-invite-sub" dir="auto">' + telEsc(what) + '</div></div>';
   if (peer.username) {
     // Each one copies on a tap. Left-to-right whatever the UI language.
