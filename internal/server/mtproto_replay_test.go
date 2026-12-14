@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -319,5 +321,107 @@ func TestCopyWhileAnsweringGetsTheAnswer(t *testing.T) {
 	a, b := <-first, <-second
 	if len(a) == 0 || !bytes.Equal(a, b) {
 		t.Fatalf("first %d bytes, copy %d bytes, equal %v", len(a), len(b), bytes.Equal(a, b))
+	}
+}
+
+// Hold the original inside dispatch. Admitted duplicates must share
+// its exact sealed response. A further copy cannot allocate another waiter.
+func TestRelayDuplicateWaiterLimit(t *testing.T) {
+	testRelayWaiters(t, 1, 15, 0)
+	testRelayWaiters(t, 1, 3, 3)
+}
+
+func testRelayWaiters(t *testing.T, cells, copies, configured int) {
+	r := newTestRelay(t, newFakeDC(t), func(cfg *MTProtoConfig) { cfg.CopyWaiters = configured })
+	if r.cfg.CopyWaiters != copies {
+		t.Fatal("unexpected waiter cap", r.cfg.CopyWaiters)
+	}
+	c := newTestClient(t, r)
+	c.mustOpen()
+	sess := r.sessions[c.ref]
+	tun := sess.currentTunnel()
+	tun.wmu.Lock()
+	var release sync.Once
+	defer release.Do(tun.wmu.Unlock)
+	type item struct {
+		ctr     uint32
+		payload []byte
+		results chan []byte
+	}
+	items := make([]item, cells)
+	for i := range items {
+		ctr, p := c.sealed(protocol.BuildMTPPoll(0))
+		items[i] = item{ctr, p, make(chan []byte, copies+1)}
+	}
+	measure := func() int64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc + m.StackInuse)
+	}
+	before := measure()
+	for _, it := range items {
+		for range copies + 1 {
+			go func() { it.results <- c.deliver(it.ctr, it.payload) }()
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sess.tmu.Lock()
+		waiting := 0
+		for _, a := range sess.answering {
+			waiting += a.waiting
+		}
+		sess.tmu.Unlock()
+		if waiting == cells*copies {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d waiters", waiting, cells*copies)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	during := measure()
+	if copies == r.cfg.CopyWaiters {
+		it := items[0]
+		if b := c.deliver(it.ctr, it.payload); len(b) != 0 {
+			t.Fatal("overflow was accepted")
+		}
+	}
+	release.Do(tun.wmu.Unlock)
+	timeout := time.After(3 * time.Second)
+	for _, it := range items {
+		var first []byte
+		for range copies + 1 {
+			select {
+			case reply := <-it.results:
+				if len(reply) == 0 || (first != nil && !bytes.Equal(first, reply)) {
+					t.Fatal("missing or different reply")
+				}
+				first = reply
+			case <-timeout:
+				t.Fatal("waiters did not drain")
+			}
+		}
+		if !bytes.Equal(first, c.deliver(it.ctr, it.payload)) {
+			t.Fatal("cached response changed")
+		}
+	}
+	sess.tmu.Lock()
+	left := len(sess.answering)
+	sess.tmu.Unlock()
+	if left != 0 {
+		t.Fatal("pending entries after release", left)
+	}
+	t.Logf("%d cells x %d copies: heap+stack delta while waiting %d bytes, after release %d bytes", cells, copies, during-before, measure()-before)
+}
+
+// Opt in to the larger load so routine tests remain lightweight.
+func TestRelayWaiterMemory(t *testing.T) {
+	if os.Getenv("TEST_RELAY_MEMORY") != "1" {
+		t.Skip("set TEST_RELAY_MEMORY=1 to measure blocked duplicate requests")
+	}
+	for _, copies := range []int{8, 15, 32} {
+		t.Run(fmt.Sprint(copies), func(t *testing.T) { testRelayWaiters(t, 30, copies, copies) })
 	}
 }

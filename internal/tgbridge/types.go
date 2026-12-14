@@ -106,11 +106,14 @@ type Message struct {
 	FromID  int64  `json:"fromId,string,omitempty"`
 	// From is the sender's name, resolved from the reply's own entities.
 	From string `json:"from,omitempty"`
-	// Media names the attachment, since none of it is downloaded. MediaName
+	// Media describes the attachment before an on-demand download. MediaName
 	// is a file name or a sticker's emoji.
-	Media     string `json:"media,omitempty"`
-	MediaName string `json:"mediaName,omitempty"`
-	MediaSize int64  `json:"mediaSize,omitempty"`
+	Media       string `json:"media,omitempty"`
+	MediaName   string `json:"mediaName,omitempty"`
+	MediaSize   int64  `json:"mediaSize,omitempty"`
+	MediaWidth  int    `json:"mediaWidth,omitempty"`
+	MediaHeight int    `json:"mediaHeight,omitempty"`
+	MediaID     int64  `json:"mediaId,string,omitempty"`
 	// Buttons are a bot's inline keyboard, listed but not pressed.
 	Buttons []Button `json:"buttons,omitempty"`
 	// ReplyTo is the message this one answers, and ReplyQuote the part of it
@@ -299,6 +302,10 @@ const (
 func mediaOf(m tg.MessageMediaClass) (kind, name string, size int64) {
 	switch v := m.(type) {
 	case *tg.MessageMediaPhoto:
+		if p, ok := v.Photo.(*tg.Photo); ok {
+			_, size := photoVariant(p)
+			return MediaPhoto, "", size
+		}
 		return MediaPhoto, "", 0
 	case *tg.MessageMediaDocument:
 		d, has := v.GetDocument()
@@ -309,7 +316,11 @@ func mediaOf(m tg.MessageMediaClass) (kind, name string, size int64) {
 		if !ok {
 			return MediaFile, "", 0
 		}
-		return documentKind(doc)
+		kind, name, size = documentKind(doc)
+		if v.Round && kind != MediaSticker {
+			kind = MediaVideoNote
+		}
+		return kind, name, size
 	case *tg.MessageMediaGeo, *tg.MessageMediaGeoLive, *tg.MessageMediaVenue:
 		return MediaGeo, "", 0
 	case *tg.MessageMediaContact:
@@ -367,6 +378,8 @@ func documentKind(doc *tg.Document) (kind, name string, size int64) {
 		switch at := a.(type) {
 		case *tg.DocumentAttributeSticker:
 			return MediaSticker, at.Alt, size
+		case *tg.DocumentAttributeCustomEmoji:
+			return MediaSticker, at.Alt, size
 		case *tg.DocumentAttributeAnimated:
 			animated = true
 		case *tg.DocumentAttributeVideo:
@@ -391,7 +404,7 @@ func documentKind(doc *tg.Document) (kind, name string, size int64) {
 		}
 	}
 	// An animated document with no sound is a GIF, whatever else it claims.
-	if animated && (kind == MediaVideo || kind == MediaFile) {
+	if (animated || doc.MimeType == "image/gif") && (kind == MediaVideo || kind == MediaFile) {
 		kind = MediaGIF
 	}
 	return kind, name, size
@@ -533,6 +546,23 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 	}
 	if media, has := msg.GetMedia(); has {
 		out.Media, out.MediaName, out.MediaSize = mediaOf(media)
+		out.MediaID = attachmentMediaID(media)
+		if photo, ok := media.(*tg.MessageMediaPhoto); ok {
+			if p, ok := photo.Photo.(*tg.Photo); ok {
+				out.MediaWidth, out.MediaHeight = photoDimensions(p)
+			}
+		}
+		// Reuse dimensions already present in history, including before download.
+		if d, ok := media.(*tg.MessageMediaDocument); ok && (out.Media == MediaVideo || out.Media == MediaGIF) {
+			if doc, ok := d.Document.(*tg.Document); ok {
+				for _, attr := range doc.Attributes {
+					if v, ok := attr.(*tg.DocumentAttributeVideo); ok && v.W > 0 && v.H > 0 {
+						out.MediaWidth, out.MediaHeight = v.W, v.H
+						break
+					}
+				}
+			}
+		}
 		if timed, expired := selfDestruct(media); timed {
 			out.Timed, out.Protected = true, true
 			if expired {

@@ -1,0 +1,7 @@
+Samsung rlottie compiled to WebAssembly, with Emscripten bindings.
+Distribution source: rlottie-wasm-vue-player 1.0.4 (dist/assets/rlottie-wasm.js and .wasm).
+https://registry.npmjs.org/rlottie-wasm-vue-player/-/rlottie-wasm-vue-player-1.0.4.tgz
+Upstream renderer: https://github.com/Samsung/rlottie
+See COPYING and COPYING.* for rlottie and bundled component licenses.
+Local glue changes: static Embind closures in place of generated JavaScript functions,
+and a 32 MiB heap growth limit. Only the worker loads these assets.

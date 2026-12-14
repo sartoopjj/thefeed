@@ -65,6 +65,7 @@ func main() {
 	mtprotoDownKBMin := flag.Int("mtproto-down-kb-per-min", 512, "MTProto: per-tunnel downstream throttle in KB/minute (0 = uncapped)")
 	mtprotoDialSeconds := flag.Int("mtproto-dial-seconds", 15, "MTProto: timeout when connecting to a Telegram data centre")
 	mtprotoMaxSessions := flag.Int("mtproto-max-sessions", 100000, "MTProto: sessions kept at once; when full, the quietest makes room for a new one")
+	mtprotoCopyWaiters := flag.Int("mtproto-copy-waiters", server.DefaultMTProtoCopyWaiters, "MTProto: maximum simultaneous duplicates waiting per request")
 	mtprotoReplyBudgetMB := flag.Int("mtproto-reply-budget-mb", 256, "MTProto: memory for replies kept for retries, all sessions together, in MB")
 	mtprotoReplySessionKB := flag.Int("mtproto-reply-session-kb", 256, "MTProto: memory for replies kept for one session's retries, in KB")
 	mtprotoTestDCs := flag.Bool("mtproto-test-dcs", false, "MTProto: dial Telegram's TEST data centres instead of production")
@@ -314,6 +315,9 @@ func main() {
 	chatIntEnv(mtprotoDownKBMin, 512, "THEFEED_MTPROTO_DOWN_KB_PER_MIN")
 	chatIntEnv(mtprotoDialSeconds, 15, "THEFEED_MTPROTO_DIAL_SECONDS")
 	chatIntEnv(mtprotoMaxSessions, 100000, "THEFEED_MTPROTO_MAX_SESSIONS")
+	if !given["mtproto-copy-waiters"] {
+		chatIntEnv(mtprotoCopyWaiters, server.DefaultMTProtoCopyWaiters, "THEFEED_MTPROTO_COPY_WAITERS")
+	}
 	chatIntEnv(mtprotoReplyBudgetMB, 256, "THEFEED_MTPROTO_REPLY_BUDGET_MB")
 	chatIntEnv(mtprotoReplySessionKB, 256, "THEFEED_MTPROTO_REPLY_SESSION_KB")
 	// THEFEED_MTPROTO_ENABLED=0 turns the tunnel off even with domains set.
@@ -479,6 +483,7 @@ func main() {
 		MTProtoIdleTTL:           time.Duration(*mtprotoIdleMinutes) * time.Minute,
 		MTProtoBufferBytes:       *mtprotoBufferKB * 1024,
 		MTProtoMaxSessions:       *mtprotoMaxSessions,
+		MTProtoCopyWaiters:       *mtprotoCopyWaiters,
 		MTProtoReplyBudget:       *mtprotoReplyBudgetMB << 20,
 		MTProtoReplySessionBytes: *mtprotoReplySessionKB << 10,
 		MTProtoDownKBPerMin:      *mtprotoDownKBMin,

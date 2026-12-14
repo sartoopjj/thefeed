@@ -29,7 +29,7 @@ const mkBtn = (state) => new Function('telState', 'telT', 'telAttrQ', 'icon', 'T
   const html = mkBtn({})('thread');
   eq('one button', (html.match(/<button/g) || []).length, 1);
   eq('it refreshes what it sits over', /onclick="telRefreshNow\('thread'\)"/.test(html), true);
-  eq('it carries the countdown ring', /tel-timer-ring/.test(html) && /tel-timer-num/.test(html), true);
+  eq('it carries the countdown ring', /tel-timer-num/.test(html), true);
   eq('and the refresh icon, for while a fetch runs', /data-i="refresh"/.test(html), true);
   eq('the countdown paints it', /class="[^"]*\btel-timer-btn\b/.test(html), true);
   eq('progress repaints its spin', /class="[^"]*\btel-refresh-btn\b/.test(html), true);
@@ -44,11 +44,8 @@ const mkBtn = (state) => new Function('telState', 'telT', 'telAttrQ', 'icon', 'T
   eq('and refuses a second press', / disabled/.test(html), true);
   eq('a background pass spins without disabling', / disabled/.test(mkBtn({ bg: true })('thread')), false);
 }
-// While it spins the ring makes way for the turning arrow, and the other way
-// round.
-eq('idle shows the ring, not the arrow', /\.tel-timer-btn \.icon\s*\{[^}]*display:\s*none/.test(css), true);
-eq('spinning shows the arrow, not the ring',
-  /\.tel-timer-btn\.spinning \.tel-timer-ring\s*\{[^}]*display:\s*none/.test(css), true);
+eq('the digits and refresh arrow share the center of the button',
+  /\.tel-timer-btn \.icon,\s*\.tel-timer-num\s*\{[^}]*grid-area: 1 \/ 1/.test(css), true);
 eq('the separate countdown button is gone', /function telCountdownHTML/.test(src), false);
 
 // --- the headers -------------------------------------------------------------

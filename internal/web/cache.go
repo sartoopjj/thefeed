@@ -51,6 +51,12 @@ func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
+	// Conversations go with everything else, but the session stays: "clear
+	// cache" must never mean "sign out".
+	if err := s.clearTelCaches(); err != nil {
+		http.Error(w, "could not clear Telegram caches", http.StatusInternalServerError)
+		return
+	}
 	deleted := 0
 	cacheDir := filepath.Join(s.dataDir, "cache")
 	if entries, err := os.ReadDir(cacheDir); err == nil {
@@ -68,11 +74,6 @@ func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.profilePics != nil {
 		s.profilePics.Clear()
-	}
-	// Conversations go with everything else, but the session stays: "clear
-	// cache" must never mean "sign out".
-	if s.tel != nil {
-		s.tel.store().Forget()
 	}
 	mediaDeleted := 0
 	if s.mediaCache != nil {
@@ -132,8 +133,12 @@ func (s *Server) handleCacheStats(w http.ResponseWriter, r *http.Request) {
 	// the queries to fetch them again -- which on this transport is a real
 	// price the user should be able to weigh separately.
 	if s.tel != nil {
-		sz := fileSize(telCachePath(s.tel.dir))
-		caches = append(caches, cacheEntry{ID: "telegram", Label: "Telegram Messages", Bytes: sz})
+		sz, err := s.telCacheSize()
+		if err != nil {
+			http.Error(w, "could not measure Telegram caches", http.StatusInternalServerError)
+			return
+		}
+		caches = append(caches, cacheEntry{ID: "telegram", Label: "Telegram Messages and Attachments", Bytes: sz})
 		total += sz
 	}
 	writeJSON(w, map[string]any{
@@ -177,8 +182,9 @@ func (s *Server) handleCacheClearOne(w http.ResponseWriter, r *http.Request) {
 	case "telegram":
 		// The cache only. The session is NOT touched: clearing storage must
 		// never sign anyone out.
-		if s.tel != nil {
-			s.tel.store().Forget()
+		if err := s.clearTelCaches(); err != nil {
+			http.Error(w, "could not clear Telegram caches", http.StatusInternalServerError)
+			return
 		}
 	case "messages":
 		cacheDir := filepath.Join(s.dataDir, "cache")

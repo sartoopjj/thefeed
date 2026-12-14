@@ -871,7 +871,7 @@ func TestRelayCapsUnflushedUpstream(t *testing.T) {
 	for i := 0; i < (mtpMaxPending/len(chunk))+4; i++ {
 		resp := tun.handle(&protocol.MTPRequest{
 			Op: protocol.MTPOpData, UpSeq: off, Chunk: chunk,
-		})
+		}, uint32(off))
 		if len(resp) > 0 && resp[0] == protocol.MTPStatusBadRequest {
 			refused = true
 			break

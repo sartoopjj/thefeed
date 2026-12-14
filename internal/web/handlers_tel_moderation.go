@@ -16,7 +16,7 @@ import (
 // dialogue per call: the answer says whether to pick a reason, add a comment,
 // or that the report was taken.
 func (s *Server) handleTelReport(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -58,7 +58,7 @@ const telBlockedPage = 100
 // handleTelBlock blocks or unblocks a person or bot (POST), or lists the
 // conversations blocked from here (GET), which is what the menus read.
 func (s *Server) handleTelBlock(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -108,7 +108,7 @@ func (s *Server) handleTelBlock(w http.ResponseWriter, r *http.Request) {
 	h.setErr(nil)
 	// Other open tabs learn it too.
 	if h.store().ApplyBlocks([]tgbridge.PeerBlock{{Peer: req.Peer, Blocked: req.Blocked}}) {
-		h.s.broadcast("event: update\ndata: \"tel-blocks\"\n\n")
+		h.broadcastBlockUpdate()
 	}
 	writeJSON(w, map[string]any{"ok": true, "blocked": req.Blocked})
 }
@@ -117,7 +117,7 @@ func (s *Server) handleTelBlock(w http.ResponseWriter, r *http.Request) {
 // peer: blocked on another device, so the chat can say so.
 func (h *telHub) noteYouBlocked(peer tgbridge.Peer, err error) {
 	if tgerr.Is(err, "YOU_BLOCKED_USER") && h.store().ApplyBlocks([]tgbridge.PeerBlock{{Peer: peer, Blocked: true}}) {
-		h.s.broadcast("event: update\ndata: \"tel-blocks\"\n\n")
+		h.broadcastBlockUpdate()
 	}
 }
 
@@ -126,7 +126,7 @@ func (h *telHub) noteYouBlocked(peer tgbridge.Peer, err error) {
 func (h *telHub) noteDelivered(peer tgbridge.Peer) {
 	if (peer.Kind == tgbridge.PeerUser || peer.Kind == tgbridge.PeerBot) &&
 		h.store().ApplyBlocks([]tgbridge.PeerBlock{{Peer: peer, Blocked: false}}) {
-		h.s.broadcast("event: update\ndata: \"tel-blocks\"\n\n")
+		h.broadcastBlockUpdate()
 	}
 }
 
@@ -146,7 +146,7 @@ func (h *telHub) readBlocked(ctx context.Context) (int, error) {
 	before := blockedIDs(h.store().BlockedPeers())
 	h.store().ReplaceBlocked(rows, total <= telBlockedPage, edits)
 	if blockedIDs(h.store().BlockedPeers()) != before {
-		h.s.broadcast("event: update\ndata: \"tel-blocks\"\n\n")
+		h.broadcastBlockUpdate()
 	}
 	return total, nil
 }
@@ -165,7 +165,7 @@ func blockedIDs(rows []tgbridge.BlockedPeer) string {
 // reads where the link leads (one query), "join" joins (one query). Both only
 // on the user's tap.
 func (s *Server) handleTelInvite(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}

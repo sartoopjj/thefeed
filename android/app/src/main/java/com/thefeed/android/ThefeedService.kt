@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import java.io.File
@@ -23,6 +25,7 @@ import mobile.Mobile
 import mobile.Server
 
 class ThefeedService : Service() {
+    private val notificationHandler = Handler(Looper.getMainLooper())
     private var server: Server? = null
     // Set from a start until it finishes; onStartCommand follows onCreate
     // before the server exists, and one server is all there may be.
@@ -90,7 +93,7 @@ class ThefeedService : Service() {
                 // The Go background chat poll calls this when new messages land.
                 s.setMessageNotifier(object : MessageNotifier {
                     override fun onNewMessages(count: Long) {
-                        maybeNotifyNewMessages(count.toInt())
+                        notificationHandler.post { maybeNotifyNewMessages(count.toInt()) }
                     }
                 })
                 val actual = s.port().toInt()
@@ -204,7 +207,7 @@ class ThefeedService : Service() {
     }
 
     // maybeNotifyNewMessages is the native side of the Go MessageNotifier. It is
-    // called from a Go poll goroutine, so it stays cheap and thread-safe. The web
+    // called on the main thread, alongside the activity’s foreground reset. The web
     // UI handles foreground alerts, so the system notification only fires while
     // the app is backgrounded.
     private fun maybeNotifyNewMessages(count: Int) {

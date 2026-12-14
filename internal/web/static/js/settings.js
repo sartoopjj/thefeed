@@ -824,8 +824,10 @@ var _storageColorMap = {
 };
 
 function loadCacheStats() {
-  fetch('/api/cache/stats').then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
-    if (!d) return;
+  return fetch('/api/cache/stats').then(function (r) {
+    if (!r.ok) throw new Error('cache stats unavailable');
+    return r.json();
+  }).then(function (d) {
     var el = document.getElementById('storageTotalEl');
     if (el) el.textContent = fmtBytes(d.total || 0);
     var inp = document.getElementById('storageBudgetInput');
@@ -854,36 +856,46 @@ function loadCacheStats() {
         + '</div></div>';
     });
     list.innerHTML = html;
-  }).catch(function () { });
+  }).catch(function () {
+    var total = document.getElementById('storageTotalEl');
+    if (total) total.textContent = '—';
+    var list = document.getElementById('storageCacheList');
+    if (list) list.textContent = t('storage_stats_failed');
+  });
 }
 
 function clearOneCache(which) {
-  fetch('/api/cache/clear-one', {
+  return fetch('/api/cache/clear-one', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ which: which })
   }).then(function (r) {
-    if (r.ok) {
-      showToast(t('cache_cleared') || 'Cleared');
-      loadCacheStats();
-    }
-  }).catch(function () { });
+    if (!r.ok) throw new Error('could not clear cache');
+    showToast(t('cache_cleared') || 'Cleared');
+    return loadCacheStats();
+  }).catch(function () { showToast(t('storage_clear_failed')); });
 }
 
 function saveCacheBudget() {
   var inp = document.getElementById('storageBudgetInput');
-  var mb = parseInt(inp && inp.value, 10);
-  if (!mb || mb < 50) { showToast(t('storage_budget_min') || 'Minimum 50 MB'); return; }
-  fetch('/api/cache/budget', {
+  var input = (inp ? inp.value : '').trim().replace(/[۰-۹٠-٩]/g, function (digit) {
+    var code = digit.charCodeAt(0);
+    return String(code >= 0x06f0 ? code - 0x06f0 : code - 0x0660);
+  });
+  var mb = Number(input);
+  if (!/^\d+$/.test(input) || !Number.isSafeInteger(mb) || mb < 50) {
+    showToast(t('storage_budget_invalid'));
+    return;
+  }
+  return fetch('/api/cache/budget', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mb: mb })
   }).then(function (r) {
-    if (r.ok) {
-      showToast(t('saved') || 'Saved');
-      loadCacheStats();
-    }
-  }).catch(function () { });
+    if (!r.ok) throw new Error('could not save cache budget');
+    showToast(t('saved') || 'Saved');
+    return loadCacheStats();
+  }).catch(function () { showToast(t('storage_budget_save_failed')); });
 }
 
 function toggleResolverBankInfo() {
@@ -1069,9 +1081,10 @@ async function doBackupRestore() {
       if (!r.ok) return r.text().then(function (txt) { throw new Error(backupErrorText(r.status, txt)); });
       return r.json();
     })
-    .then(function () {
-      showToast(t('backup_restored') || 'Backup restored');
-      setTimeout(function () { location.reload(); }, 1000);
+    .then(function (result) {
+      var skipped = result.telegramCachesSkipped > 0;
+      showToast(t(skipped ? 'backup_telegram_cache_skipped' : 'backup_restored'));
+      setTimeout(function () { location.reload(); }, skipped ? 3500 : 1000);
     })
     .catch(function (e) {
       showToast(e.message || 'Restore failed');

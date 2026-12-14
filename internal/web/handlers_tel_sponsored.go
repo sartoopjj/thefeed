@@ -45,7 +45,7 @@ func (h *telHub) setAds(key string, ads []tgbridge.Sponsored, now time.Time) {
 // handleTelSponsored returns the ads for one channel, from the cache when it
 // is fresh enough.
 func (s *Server) handleTelSponsored(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -100,7 +100,7 @@ func (s *Server) handleTelSponsored(w http.ResponseWriter, r *http.Request) {
 // its link, or reported it. Only a report is the user's own request, so only a
 // report shows its failure.
 func (s *Server) handleTelSponsoredAct(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}

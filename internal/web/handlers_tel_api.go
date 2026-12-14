@@ -19,18 +19,20 @@ import (
 // HTTP surface for the "Tel" tab. Every call is bounded: an RPC over the
 // tunnel is many DNS queries, and a hung request would wedge the UI.
 
-func (s *Server) telHubOrFail(w http.ResponseWriter) *telHub {
-	if s.tel == nil {
+func (s *Server) telHubOrFail(w http.ResponseWriter, r *http.Request) *telHub {
+	w.Header().Set("Cache-Control", "no-store")
+	h := s.telAccountHub(r.Header.Get(telAccountHeader))
+	if h == nil {
 		http.Error(w, "telegram bridge not available", http.StatusNotFound)
 		return nil
 	}
-	return s.tel
+	return h
 }
 
 // handleTelInfo reports what the UI needs to choose a screen: is a session
 // stored, are we connected, which configs can carry the tunnel.
 func (s *Server) handleTelInfo(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -49,6 +51,7 @@ func (s *Server) handleTelInfo(w http.ResponseWriter, r *http.Request) {
 	h.mu.Unlock()
 	cells := h.cells.Load()
 
+	watch, querySize := h.querySettings()
 	apiID, apiHash, isDefault := h.apiCredentials()
 	resp := map[string]any{
 		// Whether an account is signed in -- confirmed by Telegram, not guessed
@@ -68,7 +71,11 @@ func (s *Server) handleTelInfo(w http.ResponseWriter, r *http.Request) {
 		// Whether this build carries a default to go back to.
 		"defaultAvailable": telDefaultAvailable(),
 		// Background checking, so the menu can show its state.
-		"watch": h.telWatchEnabled(),
+		"watch":     watch,
+		"querySize": querySize,
+	}
+	if identity := h.identity(); identity != nil {
+		resp["accountIdentity"] = identity
 	}
 	// The user's own pair is echoed so a typo is visible and fixable.
 	if !isDefault {
@@ -88,6 +95,7 @@ func (s *Server) handleTelInfo(w http.ResponseWriter, r *http.Request) {
 	resp["sentCells"] = h.sentCells.Load()
 	resp["totalCells"] = h.totalCells.Load()
 	resp["downLeft"] = h.downLeft.Load()
+	resp["fileTransfer"] = h.fileTransfers.Load() > 0
 	if lastErr != "" {
 		resp["error"] = lastErr
 		resp["reason"] = lastErrKey
@@ -120,7 +128,7 @@ func (s *Server) handleTelInfo(w http.ResponseWriter, r *http.Request) {
 
 // handleTelConnect brings up the tunnel on one config.
 func (s *Server) handleTelConnect(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -189,7 +197,7 @@ func (s *Server) handleTelConnect(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer cancel()
 		err := h.connect(ctx, cfg, nickname, gen)
-		if h.connectDone(gen) {
+		if h.connectDone(gen, err) {
 			h.setErr(err)
 		}
 	}()
@@ -199,7 +207,7 @@ func (s *Server) handleTelConnect(w http.ResponseWriter, r *http.Request) {
 // handleTelCredentials stores the user's own app credentials, which identify
 // an app to Telegram rather than a user.
 func (s *Server) handleTelCredentials(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -233,7 +241,7 @@ func (s *Server) handleTelCredentials(w http.ResponseWriter, r *http.Request) {
 	if !req.UseDefault {
 		changed = wasDefault || oldID != req.APIID || oldHash != strings.TrimSpace(req.APIHash)
 	}
-	if err := s.setTelAPICredentials(req.APIID, req.APIHash); err != nil {
+	if err := h.setAPICredentials(req.APIID, req.APIHash); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -296,7 +304,7 @@ func cachedDialogPage(cached []tgbridge.Dialog, limit, total int, complete bool)
 // handleTelRecheck re-reads each config's metadata, since the tunnel bit
 // otherwise only arrives with ordinary feed traffic.
 func (s *Server) handleTelRecheck(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -345,7 +353,7 @@ func (s *Server) handleTelRecheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTelDisconnect(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -412,7 +420,7 @@ func (h *telHub) logCodeVia(step string, c tgbridge.CodeSent) {
 // handleTelAuth drives the login steps. The code is sent by Telegram to the
 // user's own device and typed here; it never passes through the relay.
 func (s *Server) handleTelAuth(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -460,6 +468,7 @@ func (s *Server) handleTelAuth(w http.ResponseWriter, r *http.Request) {
 
 	switch req.Action {
 	case "status":
+		gen := h.wipes.Load()
 		var st *auth.Status
 		err := h.withBridge(ctx, func(b *tgbridge.Bridge) error {
 			var e error
@@ -482,10 +491,14 @@ func (s *Server) handleTelAuth(w http.ResponseWriter, r *http.Request) {
 		// mistaken for a logout.
 		h.rememberAuthorized(st.Authorized)
 		resp := map[string]any{"ok": true, "authorized": st.Authorized}
-		if st.User != nil {
+		if st.Authorized && st.User != nil {
+			h.rememberIdentity(telIdentity{
+				Name:     strings.TrimSpace(st.User.FirstName + " " + st.User.LastName),
+				Username: st.User.Username,
+			}, gen)
 			resp["user"] = map[string]any{
 				"id": st.User.ID, "firstName": st.User.FirstName,
-				"username": st.User.Username,
+				"lastName": st.User.LastName, "username": st.User.Username,
 			}
 		}
 		writeJSON(w, resp)
@@ -638,7 +651,7 @@ func (s *Server) telLogout(w http.ResponseWriter, r *http.Request, h *telHub) {
 
 // handleTelDialogs lists conversations.
 func (s *Server) handleTelDialogs(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -747,6 +760,7 @@ func (s *Server) handleTelDialogs(w http.ResponseWriter, r *http.Request) {
 		// user had asked for, gone. Conversations that really are over are
 		// removed by the Gone path instead, which Telegram reports outright.
 		h.store().MergeDialogs(page.Dialogs)
+		h.reconcileCompleteDialogs(page)
 		h.store().SettlePins(page.Dialogs)
 		// Telegram's count of the whole list, kept so the cached answer can
 		// still tell a partial list from a complete one on the next start.
@@ -787,7 +801,7 @@ func telHistoryKind(q url.Values) (poll, looking bool) {
 
 // handleTelHistory fetches messages for one conversation.
 func (s *Server) handleTelHistory(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -845,14 +859,25 @@ func (s *Server) handleTelHistory(w http.ResponseWriter, r *http.Request) {
 	defer h.endOp()
 	ctx, cancel := context.WithTimeout(r.Context(), telCallTimeout)
 	defer cancel()
-	var msgs []tgbridge.Message
+	key := telCacheKey(peer)
+	var page tgbridge.HistoryPage
 	err := h.withBridge(ctx, func(b *tgbridge.Bridge) error {
 		var e error
-		msgs, e = b.History(ctx, peer, telAtoi(q.Get("limit"), 30),
+		page, e = b.HistoryPage(ctx, peer, telAtoi(q.Get("limit"), 30),
 			telAtoi(q.Get("offsetId"), 0), telAtoi(q.Get("minId"), 0))
-		return e
+		if e != nil {
+			return e
+		}
+		if !page.Left && (poll || looking) {
+			h.syncChannelDeletes(ctx, b, peer, page.ChannelPTS)
+		}
+		return nil
 	})
 	if err != nil {
+		if peer.ChannelBased() && tgerr.Is(err, "CHANNEL_PRIVATE") && len(h.forgetRemovedDialogs([]tgbridge.Peer{peer})) > 0 {
+			writeJSON(w, map[string]any{"ok": true, "gone": true})
+			return
+		}
 		// Same rule as the list: show what we have rather than an empty thread,
 		// which is what made a dropped link look like a channel with no posts.
 		// Only for the newest page -- paging back is a request for messages we
@@ -868,13 +893,17 @@ func (s *Server) handleTelHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.setErr(nil)
-	h.store().MergeThread(telCacheKey(peer), msgs)
-	writeJSON(w, map[string]any{"ok": true, "messages": msgs})
+	if page.Left && len(h.forgetRemovedDialogs([]tgbridge.Peer{peer})) > 0 {
+		writeJSON(w, map[string]any{"ok": true, "gone": true})
+		return
+	}
+	h.store().MergeThread(key, page.Messages)
+	writeJSON(w, map[string]any{"ok": true, "messages": page.Messages, "deleted": h.store().Deleted(key)})
 }
 
 // handleTelSend sends a text message.
 func (s *Server) handleTelSend(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -935,7 +964,7 @@ func (s *Server) handleTelSend(w http.ResponseWriter, r *http.Request) {
 // handleTelDelete removes a conversation: leaving a channel, or clearing a
 // private/group history. Destructive, so the UI confirms first.
 func (s *Server) handleTelDelete(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -982,7 +1011,7 @@ func (s *Server) handleTelDelete(w http.ResponseWriter, r *http.Request) {
 // handleTelResolve finds a peer by @username, so a conversation can be started
 // with someone who is not in the dialog list yet.
 func (s *Server) handleTelResolve(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1024,7 +1053,7 @@ func (s *Server) handleTelResolve(w http.ResponseWriter, r *http.Request) {
 
 // handleTelWatch turns background checking on or off.
 func (s *Server) handleTelWatch(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1039,7 +1068,7 @@ func (s *Server) handleTelWatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", 400)
 		return
 	}
-	if err := s.setTelWatch(req.On); err != nil {
+	if err := h.setWatch(req.On); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -1054,7 +1083,7 @@ func (s *Server) handleTelWatch(w http.ResponseWriter, r *http.Request) {
 // handleTelPeer re-reads one conversation's row for the read mark behind the
 // second tick. One row instead of a page.
 func (s *Server) handleTelPeer(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1096,7 +1125,7 @@ func (s *Server) handleTelPeer(w http.ResponseWriter, r *http.Request) {
 // brings both. A failed read leaves what was there: an old description is
 // still shown.
 func (s *Server) handleTelMembers(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1229,7 +1258,7 @@ func telMembersRefused(err error) bool {
 // handleTelRead clears a conversation's unread count. Separate from history so
 // reading older messages never marks anything read by accident.
 func (s *Server) handleTelRead(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1459,7 +1488,7 @@ func isPasswordNeeded(err error) bool {
 
 // handleTelMute turns notifications for one conversation on or off.
 func (s *Server) handleTelMute(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1498,7 +1527,7 @@ func (s *Server) handleTelMute(w http.ResponseWriter, r *http.Request) {
 // screen. Counters only: no message bodies cross the link, so a whole screen
 // costs a fraction of re-reading the page.
 func (s *Server) handleTelStats(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1542,7 +1571,7 @@ func (s *Server) handleTelStats(w http.ResponseWriter, r *http.Request) {
 // handleTelReact sets or clears this account's reaction on one message. An
 // empty emoji removes it, which is how tapping your own choice again works.
 func (s *Server) handleTelReact(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -1586,7 +1615,7 @@ func (s *Server) handleTelReact(w http.ResponseWriter, r *http.Request) {
 
 // handleTelJoin subscribes to a channel the user is currently only reading.
 func (s *Server) handleTelJoin(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}

@@ -1,7 +1,9 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -11,6 +13,87 @@ import (
 
 	"github.com/sartoopjj/thefeed/internal/tgbridge"
 )
+
+type channelDeleteTestReader struct {
+	diff    func(int) ([]int, int, error)
+	missing func([]int) ([]int, error)
+}
+
+func (r channelDeleteTestReader) ChannelDeletes(_ context.Context, _ tgbridge.Peer, pts int) ([]int, int, error) {
+	return r.diff(pts)
+}
+
+func (r channelDeleteTestReader) MissingChannelMessages(_ context.Context, _ tgbridge.Peer, ids []int) ([]int, error) {
+	return r.missing(ids)
+}
+
+func TestChannelDeleteSyncRecoversAndKeepsCursorOnFailure(t *testing.T) {
+	c := delCache(t)
+	h := &telHub{cache: c}
+	key := telCacheKey(delSuper)
+	reader := channelDeleteTestReader{missing: func(ids []int) ([]int, error) {
+		if !reflect.DeepEqual(ids, []int{5, 6, 7}) {
+			t.Fatalf("first validation asked for %v", ids)
+		}
+		return []int{5}, nil
+	}}
+	h.syncChannelDeletes(t.Context(), reader, delSuper, 10)
+	// No more requests if nothing in the channel changed.
+	h.syncChannelDeletes(t.Context(), channelDeleteTestReader{}, delSuper, 10)
+	reader.diff = func(pts int) ([]int, int, error) {
+		if pts != 10 {
+			t.Fatalf("requested from %d", pts)
+		}
+		return nil, 0, errors.New("tunnel offline")
+	}
+	h.syncChannelDeletes(t.Context(), reader, delSuper, 12)
+	if pts, _ := c.channelDeleteCursor(key); pts != 10 {
+		t.Fatalf("failed fetch advanced to %d", pts)
+	}
+	reader.diff = func(int) ([]int, int, error) { return []int{6}, 11, nil }
+	h.syncChannelDeletes(t.Context(), reader, delSuper, 12)
+	reader.diff = func(pts int) ([]int, int, error) {
+		if pts != 11 {
+			t.Fatalf("partial difference advanced to %d", pts)
+		}
+		return nil, 0, nil
+	}
+	reader.missing = func(ids []int) ([]int, error) {
+		if !reflect.DeepEqual(ids, []int{7}) {
+			t.Fatalf("recovery asked for %v", ids)
+		}
+		return []int{7}, nil
+	}
+	h.syncChannelDeletes(t.Context(), reader, delSuper, 12)
+	if got := c.Deleted(key); !reflect.DeepEqual(got, []int{5, 6, 7}) {
+		t.Fatalf("tombstones %v", got)
+	}
+	if got := delIDs(c, delBasic); !reflect.DeepEqual(got, []int{5, 6, 7}) {
+		t.Fatalf("same numbered basic group messages changed: %v", got)
+	}
+}
+
+func TestRemovedDialogsKeepPartialPagesAndOtherNamespaces(t *testing.T) {
+	c := delCache(t)
+	h := &telHub{cache: c, s: &Server{}}
+	h.reconcileCompleteDialogs(&tgbridge.DialogPage{Dialogs: []tgbridge.Dialog{{Peer: delBasic}}})
+	forum := tgbridge.Peer{Kind: tgbridge.PeerForum, ID: delBasic.ID, AccessHash: 3}
+	c.MergeDialogs([]tgbridge.Dialog{{Peer: forum}})
+	removed := h.forgetRemovedDialogs([]tgbridge.Peer{{Kind: tgbridge.PeerChannel, ID: delBasic.ID}})
+	if !reflect.DeepEqual(removed, []string{telCacheKey(forum)}) {
+		t.Fatalf("removed %v", removed)
+	}
+	if len(c.Dialogs()) != 4 {
+		t.Fatalf("lost rows from a partial page: %v", c.Dialogs())
+	}
+	h.reconcileCompleteDialogs(&tgbridge.DialogPage{Complete: true, Dialogs: []tgbridge.Dialog{{Peer: delBasic}}})
+	if _, ok := c.PeerFor(telCacheKey(delSuper)); ok {
+		t.Fatal("removed group survived a complete refresh")
+	}
+	if _, ok := c.PeerFor(telCacheKey(delBasic)); !ok {
+		t.Fatal("present basic group was removed")
+	}
+}
 
 var (
 	delUser   = tgbridge.Peer{Kind: tgbridge.PeerUser, ID: 10, AccessHash: 1}
@@ -117,8 +200,8 @@ func TestDeletedLastMessageLeavesThePreview(t *testing.T) {
 		t.Errorf("row after delete: top %d preview %q", row.TopMsg, row.Preview)
 	}
 	c.ApplyDeletes([]tgbridge.Deletion{{IDs: []int{5, 6}}})
-	if row := c.Dialogs()[0]; row.Preview != "" {
-		t.Errorf("nothing left, but preview %q", row.Preview)
+	if row := c.Dialogs()[0]; row.Preview != "" || row.TopMsg != 0 || row.When != 0 {
+		t.Errorf("empty conversation kept stale metadata: %+v", row)
 	}
 }
 

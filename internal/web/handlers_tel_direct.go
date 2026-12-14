@@ -34,7 +34,7 @@ func (c *telCache) SetDirect(key string, p tgbridge.Peer) {
 // handleTelDirect finds the conversation for writing to a channel's admins:
 // from the cache, or with one call the first time.
 func (s *Server) handleTelDirect(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}

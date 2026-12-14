@@ -91,6 +91,22 @@ func (b *Bridge) State(ctx context.Context) (UpdateState, error) {
 	if err != nil {
 		return UpdateState{}, err
 	}
+	state, err := readUpdateState(ctx, api)
+	if err == nil {
+		b.mu.Lock()
+		if b.api == api {
+			refs := &b.attachmentRefs
+			if refs.channelPTS == 0 && !sameAttachmentCursor(refs.cursor, state) {
+				refs.files = nil
+			}
+			b.attachmentCursor = state
+		}
+		b.mu.Unlock()
+	}
+	return state, err
+}
+
+func readUpdateState(ctx context.Context, api *tg.Client) (UpdateState, error) {
 	st, err := api.UpdatesGetState(ctx)
 	if err != nil {
 		return UpdateState{}, err
@@ -102,11 +118,12 @@ func (b *Bridge) State(ctx context.Context) (UpdateState, error) {
 
 // Changes asks for everything new since from. An unmoved account answers with
 // updates.differenceEmpty, which carries no messages at all.
-func (b *Bridge) Changes(ctx context.Context, from UpdateState) (*Changes, error) {
+func (b *Bridge) Changes(ctx context.Context, from UpdateState) (changes *Changes, err error) {
 	_, api, err := b.snapshot()
 	if err != nil {
 		return nil, err
 	}
+	defer func() { b.invalidateAttachmentChanges(api, changes) }()
 	if !from.Known() {
 		return &Changes{Resync: true}, nil
 	}
@@ -242,6 +259,19 @@ func otherUpdates(ups []tg.UpdateClass, users []tg.UserClass, chats []tg.ChatCla
 	seen := map[int64]bool{}
 	idx := peerIndex(users, chats)
 	left := leftChannels(chats)
+	for _, chat := range chats {
+		switch c := chat.(type) {
+		case *tg.Chat:
+			if c.Left || c.Deactivated {
+				out.Gone = append(out.Gone, Peer{Kind: PeerGroup, ID: c.ID})
+			}
+		case *tg.ChatForbidden:
+			out.Gone = append(out.Gone, Peer{Kind: PeerGroup, ID: c.ID})
+		}
+	}
+	for _, p := range left {
+		out.Gone = append(out.Gone, p)
+	}
 	for _, up := range ups {
 		switch u := up.(type) {
 		case *tg.UpdateNewChannelMessage:
@@ -268,8 +298,7 @@ func otherUpdates(ups []tg.UpdateClass, users []tg.UserClass, chats []tg.ChatCla
 			seen[u.ChannelID] = true
 			// Left or thrown out: the entity says so outright, so the row goes
 			// without paying for the whole conversation list to find out.
-			if p, ok := left[u.ChannelID]; ok {
-				out.Gone = append(out.Gone, p)
+			if _, ok := left[u.ChannelID]; ok {
 				continue
 			}
 			if p, ok := idx["n"+itoa64(u.ChannelID)]; ok {
@@ -358,9 +387,13 @@ func leftChannels(chats []tg.ChatClass) map[int64]Peer {
 	for _, c := range chats {
 		switch cc := c.(type) {
 		case *tg.ChannelForbidden:
-			out[cc.ID] = Peer{Kind: PeerChannel, ID: cc.ID, AccessHash: cc.AccessHash, Title: cc.Title}
+			kind := PeerChannel
+			if cc.Megagroup {
+				kind = PeerGroup
+			}
+			out[cc.ID] = Peer{Kind: kind, ID: cc.ID, AccessHash: cc.AccessHash, Title: cc.Title}
 		case *tg.Channel:
-			if cc.Left {
+			if cc.Left && !cc.Min && !cc.Monoforum {
 				out[cc.ID] = peerFromChannel(cc)
 			}
 		}

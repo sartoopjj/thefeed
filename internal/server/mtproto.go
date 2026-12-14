@@ -33,7 +33,7 @@ const (
 	// seal; TestReplyFillsTheDNSResponse measures what is actually left.
 	// Downstream is where a conversation's bulk travels, so every byte short
 	// of the limit is an extra query the user waits for.
-	mtpMaxDownPerReply = 580
+	mtpMaxDownPerReply = protocol.MTPDownSlice
 	// mtpDefaultBuffer caps per-tunnel downstream held in memory. Once full the
 	// relay stops reading from Telegram, so a fast DC cannot outrun a slow DNS
 	// client and exhaust the server's memory. 32 KiB is ~60 replies of runway
@@ -75,6 +75,8 @@ type MTProtoConfig struct {
 	// Past it new replies are not kept: a retry goes unanswered and the client
 	// re-sends under a new counter. 0 means mtpDefaultReplyBudget.
 	ReplyBudget int
+	// CopyWaiters limits simultaneous duplicates waiting for one sealed answer.
+	CopyWaiters int
 	// IdleTTL expires a tunnel with no cells. The client re-opens on next use,
 	// which costs a reconnect, not a fresh login.
 	IdleTTL time.Duration
@@ -132,9 +134,10 @@ type mtpTunnel struct {
 	// Lock order is always wmu, then dialing, then mu.
 	wmu sync.Mutex
 
-	upOff   uint16 // next upstream offset expected
-	down    []byte // downstream waiting for the client
-	downOff uint16 // stream offset of down[0]
+	upOff          uint16 // next upstream offset expected
+	down           []byte // downstream waiting for the client
+	downOff        uint16 // stream offset of down[0]
+	downAckCounter uint32 // counter that last advanced downOff
 
 	upstreamDone bool // the DC hung up (or errored); deliver what is left, then report
 	closed       bool
@@ -230,14 +233,14 @@ type mtpAnswer struct {
 
 const (
 	// mtpCopyWait bounds how long a copy waits for its first copy's answer;
-	// mtpCopyWaiters how many copies of one cell may wait at once.
-	mtpCopyWait    = 5 * time.Second
-	mtpCopyWaiters = 8
+	// DefaultMTProtoCopyWaiters excludes the original request.
+	mtpCopyWait               = 5 * time.Second
+	DefaultMTProtoCopyWaiters = 15
 )
 
 // mtpReplies holds a session's recent sealed replies by request counter. A
-// client retries a cell three times, each after its own timeout (up to 60 s),
-// so replies are kept for mtpReplyKeep, within mtpReplyBytes per session.
+// retry after eviction must use a fresh counter. Never regenerate a reply
+// for an already answered counter.
 type mtpReplies struct {
 	byCtr map[uint32][]byte
 	order []mtpKept // oldest first
@@ -428,6 +431,9 @@ func NewMTProtoRelay(cfg MTProtoConfig) *MTProtoRelay {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = mtpDefaultMaxSessions
 	}
+	if cfg.CopyWaiters <= 0 {
+		cfg.CopyWaiters = DefaultMTProtoCopyWaiters
+	}
 	if cfg.ReplyBudget <= 0 {
 		cfg.ReplyBudget = mtpDefaultReplyBudget
 	}
@@ -617,7 +623,7 @@ func (r *MTProtoRelay) HandleCell(selector [protocol.ChatSelectorSize]byte, coun
 		return reply
 	}
 	if a := sess.answering[counter]; a != nil {
-		if a.waiting >= mtpCopyWaiters {
+		if a.waiting >= r.cfg.CopyWaiters {
 			sess.tmu.Unlock()
 			return []byte{}
 		}
@@ -878,6 +884,10 @@ func (r *MTProtoRelay) dispatch(ref [protocol.ChatSelectorSize]byte, sess *mtpSe
 			return protocol.MTPStatusOK, reply
 		}
 		reply := r.open(ref, sess, dc, counter, now)
+		if len(plaintext) >= 3 && plaintext[2]&protocol.MTPReadWindowFlag != 0 &&
+			len(reply) == 2 && reply[0] == protocol.MTPStatusOK {
+			reply = append(reply, protocol.MTPReadWindowFlag)
+		}
 		sess.rememberCtl(counter, reply)
 		return protocol.MTPStatusOK, reply
 
@@ -899,7 +909,7 @@ func (r *MTProtoRelay) dispatch(ref [protocol.ChatSelectorSize]byte, sess *mtpSe
 		sess.rememberCtl(counter, reply)
 		return protocol.MTPStatusOK, reply
 
-	case protocol.MTPOpData, protocol.MTPOpDataEnd, protocol.MTPOpPoll:
+	case protocol.MTPOpData, protocol.MTPOpDataEnd, protocol.MTPOpPoll, protocol.MTPOpRead:
 		req, err := protocol.ParseMTPRequest(plaintext)
 		if err != nil {
 			return protocol.MTPStatusBadRequest, nil
@@ -908,7 +918,7 @@ func (r *MTProtoRelay) dispatch(ref [protocol.ChatSelectorSize]byte, sess *mtpSe
 		if t == nil || counter < t.from {
 			return protocol.MTPStatusOK, []byte{protocol.MTPStatusNoTunnel}
 		}
-		return protocol.MTPStatusOK, t.handle(req)
+		return protocol.MTPStatusOK, t.handle(req, counter)
 	}
 	return protocol.MTPStatusBadRequest, nil
 }
@@ -1168,7 +1178,7 @@ func (t *mtpTunnel) flushUpstream() (int, byte) {
 }
 
 // handle applies one DATA or POLL request and builds the reply.
-func (t *mtpTunnel) handle(req *protocol.MTPRequest) []byte {
+func (t *mtpTunnel) handle(req *protocol.MTPRequest, counter uint32) []byte {
 	t.mu.Lock()
 	// Accept only the slice that starts where the stream is. An earlier offset
 	// is a replay of a cell whose reply was lost: ignore it and re-ack, so
@@ -1203,7 +1213,10 @@ func (t *mtpTunnel) handle(req *protocol.MTPRequest) []byte {
 	defer t.mu.Unlock()
 
 	// Drop what the client has acknowledged, then hand back the next slice.
-	if adv := protocol.MTPSeqDelta(t.downOff, req.DownAck); adv > 0 && adv <= len(t.down) {
+	// A very late first copy (e.g. a cancelled idle poll) may appear
+	// ahead after a sequence wrap. Its counter predates the newer ACK.
+	if adv := protocol.MTPSeqDelta(t.downOff, req.DownAck); counter >= t.downAckCounter && adv > 0 && adv <= len(t.down) {
+		t.downAckCounter = counter
 		t.down = t.down[adv:]
 		t.downOff = req.DownAck
 		// Acknowledged is the only thing that definitely left: charge it here,
@@ -1212,33 +1225,39 @@ func (t *mtpTunnel) handle(req *protocol.MTPRequest) []byte {
 		t.cond.Broadcast() // the read loop may be parked on a full buffer
 	}
 
-	n := len(t.down)
-	if n > mtpMaxDownPerReply {
-		n = mtpMaxDownPerReply
+	start, end := 0, len(t.down)
+	seq := t.downOff
+	indexed := req.Op == protocol.MTPOpRead
+	if indexed {
+		// Indexed requests may only read within the same contiguous budget
+		// a series of ordinary polls would be allowed to acknowledge.
+		end = t.throttleLocked(end)
+		delta := protocol.MTPSeqDelta(req.DownAck, req.DownStart)
+		start = protocol.MTPSeqDelta(t.downOff, req.DownStart)
+		seq = req.DownStart
+		if delta < 0 || delta >= protocol.MTPMaxReadWindow*mtpMaxDownPerReply ||
+			start < 0 || start > end {
+			return protocol.BuildMTPReply(protocol.MTPReply{UpAck: t.upOff, DownSeq: seq})
+		}
 	}
-	n = t.throttleLocked(n)
-	// The one line that answers "is the far end saying anything?": bytes
-	// written upstream, bytes handed back, and what is still buffered.
+	n := min(end-start, mtpMaxDownPerReply)
+	if !indexed {
+		n = t.throttleLocked(n)
+	}
 	if t.debug {
 		log.Printf("[mtproto] data up=%d down=%d buffered=%d upstreamDone=%v",
 			wrote, n, len(t.down)-n, t.upstreamDone)
 	}
-	// What is still held for this client, so the UI can say "receiving" with a
-	// number instead of showing an unexplained wait.
-	left := len(t.down) - n
-	if left > 0xffff {
-		left = 0xffff
-	}
 	reply := protocol.MTPReply{
 		Status:   protocol.MTPStatusOK,
 		UpAck:    t.upOff,
-		DownSeq:  t.downOff,
-		DownLeft: uint16(left),
-		Down:     t.down[:n],
+		DownSeq:  seq,
+		DownLeft: uint16(min(0xffff, end-start-n)),
+		Down:     t.down[start : start+n],
 	}
-	// Report the far end only once everything buffered has been handed over,
-	// so a session that ends mid-reply loses nothing.
-	if t.upstreamDone && len(t.down) == n {
+	// A later indexed slice cannot declare EOF while an earlier slice may
+	// be missing. The next ordinary poll can report EOF after the final ack.
+	if !indexed && t.upstreamDone && len(t.down) == n {
 		reply.Status = protocol.MTPStatusUpstreamClosed
 	}
 	return protocol.BuildMTPReply(reply)

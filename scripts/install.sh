@@ -560,6 +560,11 @@ setup_config() {
     fi
 
     # Memory the proxy may use: sessions kept, and replies kept for retries.
+    local mtproto_copy_waiters=15
+    if $is_update; then
+        mtproto_copy_waiters=$(env_get THEFEED_MTPROTO_COPY_WAITERS)
+        [[ "$mtproto_copy_waiters" =~ ^[1-9][0-9]*$ ]] || mtproto_copy_waiters=15
+    fi
     local cur_mtp_sessions="" cur_mtp_reply_kb="" cur_mtp_reply_mb=""
     if $is_update; then
         cur_mtp_sessions=$(env_get THEFEED_MTPROTO_MAX_SESSIONS)
@@ -758,6 +763,7 @@ THEFEED_MTPROTO_MAX_TUNNELS=${mtproto_max_tunnels}
 THEFEED_MTPROTO_MAX_SESSIONS=${mtproto_max_sessions}
 THEFEED_MTPROTO_REPLY_SESSION_KB=${mtproto_reply_kb}
 THEFEED_MTPROTO_REPLY_BUDGET_MB=${mtproto_reply_mb}
+THEFEED_MTPROTO_COPY_WAITERS=${mtproto_copy_waiters}
 THEFEED_KEY=${passkey}
 THEFEED_ALLOW_MANAGE=${allow_manage}
 THEFEED_MSG_LIMIT=${msg_limit}
@@ -840,6 +846,7 @@ THEFEED_MTPROTO_MAX_TUNNELS=${mtproto_max_tunnels}
 THEFEED_MTPROTO_MAX_SESSIONS=${mtproto_max_sessions}
 THEFEED_MTPROTO_REPLY_SESSION_KB=${mtproto_reply_kb}
 THEFEED_MTPROTO_REPLY_BUDGET_MB=${mtproto_reply_mb}
+THEFEED_MTPROTO_COPY_WAITERS=${mtproto_copy_waiters}
 THEFEED_KEY=${passkey}
 THEFEED_ALLOW_MANAGE=${allow_manage}
 THEFEED_MSG_LIMIT=${msg_limit}

@@ -794,6 +794,12 @@ window.handleAndroidBack = async function () {
   if (linkSheet && linkSheet.parentNode) { linkSheet.parentNode.removeChild(linkSheet); return; }
 
   // Any open modal dialog (profiles, link sheet, info dialog, close-confirm…).
+  if (typeof telAttachmentController !== 'undefined' && telAttachmentController) {
+    var decline = document.querySelector('.modal-overlay.active #confirmNo');
+    if (decline) decline.click();
+    else telCloseSheet();
+    return;
+  }
   var openModal = document.querySelector('.modal-overlay.active');
   if (openModal) { openModal.classList.remove('active'); return; }
 
@@ -906,14 +912,21 @@ async function mediaOpen(msgID) {
     showMediaPlayer(entry, tag);
     return;
   }
-  if (androidBridge && androidBridge.openMedia) {
-    var fname = mediaFilenameFor(msgID, tag, entry.mime);
+  return openMediaDocument(entry, mediaFilenameFor(msgID, tag, entry.mime));
+}
+
+async function openMediaDocument(entry, fname) {
+  var bridge = window.Android || window.IOS;
+  if (bridge && bridge.openMedia) {
     try {
       var b64 = await blobToBase64(entry.blob);
-      androidBridge.openMedia(b64, entry.mime || 'application/octet-stream', fname);
-    } catch (e) { }
-    return;
+      if (await bridge.openMedia(b64, entry.mime || entry.blob.type || 'application/octet-stream', fname) === false)
+        return triggerDownload(entry.blob, fname);
+      return;
+    } catch (e) { return triggerDownload(entry.blob, fname); }
   }
+  if (entry.blob.type !== 'application/pdf' || (await entry.blob.slice(0, 5).text()) !== '%PDF-')
+    return triggerDownload(entry.blob, fname);
   try {
     var a = document.createElement('a');
     a.href = entry.url;
@@ -926,9 +939,8 @@ async function mediaOpen(msgID) {
   } catch (e) { }
 }
 
-function showMediaPlayer(entry, tag) {
-  var existing = document.getElementById('mediaLightbox');
-  if (existing) existing.remove();
+function showMediaPlayer(entry, tag, inlineVideo) {
+  closeMediaLightbox();
   var isAudio = (tag === '[AUDIO]' || tag === '[VOICE]');
   var mime = entry.mime || (isAudio ? 'audio/mpeg' : 'video/mp4');
   var element = isAudio
@@ -945,7 +957,13 @@ function showMediaPlayer(entry, tag) {
     overlay.removeEventListener('click', onClick);
     document.removeEventListener('keydown', onKey);
     var media = overlay.querySelector('audio,video');
-    if (media) { try { media.pause(); } catch (e) { } }
+    if (media) {
+      media.pause();
+      if (inlineVideo && inlineVideo.isConnected && media.readyState) {
+        inlineVideo.currentTime = media.currentTime;
+        inlineVideo.playbackRate = media.playbackRate;
+      }
+    }
     if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
     mediaLightboxCloser = null;
   };
@@ -968,6 +986,22 @@ function showMediaPlayer(entry, tag) {
   var idx = speeds.indexOf(saved);
   if (idx < 0) idx = 0;
   var media = overlay.querySelector('audio,video');
+  if (inlineVideo) {
+    media.currentTime = inlineVideo.currentTime;
+    media.muted = inlineVideo.muted;
+    media.loop = inlineVideo.loop;
+  }
+  var swipeStart;
+  overlay.addEventListener('touchstart', function (e) {
+    var p = e.touches[0];
+    swipeStart = e.touches.length === 1 && (e.target === overlay ||
+      (e.target === media && !isAudio && p.clientY < media.getBoundingClientRect().bottom - 48)) ? p : null;
+  }, { passive: true });
+  overlay.addEventListener('touchcancel', function () { swipeStart = null; });
+  overlay.addEventListener('touchend', function (e) {
+    if (swipeStart && !e.touches.length && mediaDismissSwipe(swipeStart, e.changedTouches[0])) close();
+    swipeStart = null;
+  });
   var speedBtn = overlay.querySelector('.media-lightbox-speed');
   function applySpeed() {
     var s = speeds[idx];
@@ -1025,8 +1059,7 @@ function closeMediaLightbox() {
 }
 
 function showImageLightbox(blobURL, alt) {
-  var existing = document.getElementById('mediaLightbox');
-  if (existing) existing.remove();
+  closeMediaLightbox();
   var overlay = document.createElement('div');
   overlay.id = 'mediaLightbox';
   overlay.className = 'media-lightbox';
@@ -1055,20 +1088,28 @@ function showImageLightbox(blobURL, alt) {
   // Pinch-zoom + pan + double-tap on the image.
   var imgEl = overlay.querySelector('.media-lightbox-img');
   var zoomBusy = false;
-  attachPinchZoom(imgEl, function (busy) { zoomBusy = busy; });
+  attachPinchZoom(imgEl, function (busy) { zoomBusy = busy; }, close);
+}
+
+function mediaDismissSwipe(start, end) {
+  var dy = Math.abs(end.clientY - start.clientY);
+  return dy >= 64 && dy > 1.5 * Math.abs(end.clientX - start.clientX);
 }
 
 // Two-finger pinch + drag-to-pan + double-tap toggle. Uses
 // CSS transform so we don't need a library. busyCb fires true on
 // multi-touch start and false a tick after touchend so the click
 // close handler can ignore the trailing tap.
-function attachPinchZoom(el, busyCb) {
+function attachPinchZoom(el, busyCb, dismiss) {
+  var swipe = null;
   var scale = 1, startScale = 1;
   var translateX = 0, translateY = 0;
   var startTX = 0, startTY = 0;
   var pinchStartDist = 0;
   var lastTap = 0;
   var lastTouchEnd = 0;
+  var tapStart = null;
+  var previousTap = null;
   el.style.touchAction = 'none';
   el.style.transformOrigin = 'center center';
   el.style.transition = 'transform 0.1s ease-out';
@@ -1095,6 +1136,10 @@ function attachPinchZoom(el, busyCb) {
     translateY = Math.max(-maxY, Math.min(maxY, translateY));
   }
   el.addEventListener('touchstart', function (e) {
+    var touch = e.touches[0];
+    swipe = e.touches.length === 1 && scale === 1 ? touch : null;
+    tapStart = e.touches.length === 1 ? { x: touch.clientX, y: touch.clientY, at: Date.now() } : null;
+    if (!tapStart) previousTap = null;
     if (e.touches.length === 2) {
       e.preventDefault();
       pinchStartDist = distance(e.touches[0], e.touches[1]);
@@ -1107,6 +1152,9 @@ function attachPinchZoom(el, busyCb) {
     }
   }, { passive: false });
   el.addEventListener('touchmove', function (e) {
+    if (tapStart && Math.hypot(e.touches[0].clientX - tapStart.x, e.touches[0].clientY - tapStart.y) > 10) {
+      tapStart = previousTap = null;
+    }
     if (e.touches.length === 2 && pinchStartDist > 0) {
       e.preventDefault();
       var d = distance(e.touches[0], e.touches[1]);
@@ -1122,7 +1170,24 @@ function attachPinchZoom(el, busyCb) {
     }
   }, { passive: false });
   el.addEventListener('touchend', function (e) {
+    if (swipe && !e.touches.length && dismiss) {
+      if (mediaDismissSwipe(swipe, e.changedTouches[0])) {
+        dismiss();
+        return;
+      }
+    }
+    swipe = null;
     lastTouchEnd = Date.now();
+    if (tapStart && !e.touches.length && lastTouchEnd - tapStart.at < 300) {
+      if (previousTap && tapStart.at - previousTap.at < 300 &&
+          Math.hypot(tapStart.x - previousTap.x, tapStart.y - previousTap.y) < 30) {
+        toggleZoom();
+        previousTap = null;
+      } else {
+        previousTap = tapStart;
+      }
+    }
+    tapStart = null;
     setTimeout(function () { if (busyCb) busyCb(false); }, 50);
     pinchStartDist = 0;
     // 2→1 finger: re-seed pan origin so the leftover finger doesn't
@@ -1136,20 +1201,28 @@ function attachPinchZoom(el, busyCb) {
       apply();
     }
   });
+  el.addEventListener('touchcancel', function () {
+    swipe = tapStart = previousTap = null;
+    pinchStartDist = 0;
+    if (busyCb) busyCb(false);
+  });
+  function toggleZoom() {
+    scale = scale === 1 ? 2 : 1;
+    translateX = translateY = 0;
+    apply();
+  }
   el.addEventListener('click', function (e) {
-    // Ignore clicks that immediately follow a pinch.
-    if (Date.now() - lastTouchEnd < 100) { e.stopPropagation(); return; }
+    // Touch taps were handled on touchend, including on WebViews that
+    // suppress the synthetic click following a pinch.
+    if (Date.now() - lastTouchEnd < 400) return;
     var now = Date.now();
     if (now - lastTap < 300) {
       e.stopPropagation();
-      if (scale === 1) {
-        scale = 2;
-      } else {
-        scale = 1; translateX = 0; translateY = 0;
-      }
-      apply();
+      toggleZoom();
+      lastTap = 0;
+    } else {
+      lastTap = now;
     }
-    lastTap = now;
   });
 }
 
@@ -1173,28 +1246,31 @@ async function mediaShare(msgID) {
   var card = document.getElementById('media-' + msgID);
   var tag = card ? card.getAttribute('data-tag') : '';
   var fname = mediaFilenameFor(msgID, tag, entry.mime);
-  if (androidBridge && androidBridge.shareMedia) {
-    try {
-      var b64 = await blobToBase64(entry.blob);
-      androidBridge.shareMedia(b64, entry.mime || 'application/octet-stream', fname);
-    } catch (e) { }
-    return;
-  }
-  var file;
+  return shareMediaBlob(entry.blob, fname);
+}
+
+async function shareMediaBlob(blob, filename) {
+  var bridge = window.Android || window.IOS;
   try {
-    file = new File([entry.blob], fname, { type: entry.mime || 'application/octet-stream' });
+    if (bridge && typeof bridge.shareMedia === 'function') {
+      var data = await blobToBase64(blob);
+      if (bridge.shareMedia(data, blob.type || 'application/octet-stream', filename) === false) {
+        showToast(t('media_share_failed'));
+      }
+      return;
+    }
+    if (navigator.share && typeof File === 'function') {
+      var file = new File([blob], filename, { type: blob.type });
+      var payload = { files: [file], title: filename };
+      if (!navigator.canShare || navigator.canShare(payload)) {
+        await navigator.share(payload);
+        return;
+      }
+    }
+    return triggerDownload(blob, filename);
   } catch (e) {
-    mediaSave(msgID);
-    return;
+    if (e.name !== 'AbortError') showToast(t('media_share_failed'));
   }
-  var data = { files: [file], title: fname };
-  if (navigator.canShare && !navigator.canShare(data)) {
-    mediaSave(msgID);
-    return;
-  }
-  try {
-    await navigator.share(data);
-  } catch (e) { }
 }
 
 function mediaShowError(card, msg) {

@@ -150,6 +150,8 @@ type Options struct {
 	APIHash string
 	// Dial opens a tunnel to a data centre by id.
 	Dial Dialer
+	// MediaDial opens a separate relay session for a concurrent data-DC connection.
+	MediaDial Dialer
 	// Session stores the auth key. Required: without persistence the user
 	// would have to re-authenticate on every start, and each login costs a
 	// code round trip through Telegram.
@@ -179,7 +181,7 @@ func NewClient(opts Options) (*telegram.Client, error) {
 	if opts.Session == nil {
 		return nil, errors.New("tgbridge: session storage required")
 	}
-	resolver, err := NewResolver(opts.Dial)
+	resolver, err := newResolver(opts.Dial, opts.MediaDial)
 	if err != nil {
 		return nil, err
 	}

@@ -20,6 +20,7 @@ func TestServerFlagsHaveEnvVars(t *testing.T) {
 
 	// Configuration that an operator sets to run the server.
 	for _, pair := range [][2]string{
+		{"mtproto-copy-waiters", "THEFEED_MTPROTO_COPY_WAITERS"},
 		{"data-dir", "THEFEED_DATA_DIR"},
 		{"listen", "THEFEED_LISTEN"},
 		{"channels", "THEFEED_CHANNELS"},

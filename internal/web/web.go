@@ -123,7 +123,8 @@ type ProfileList struct {
 	// A pointer, not a bool: nil means the user has never chosen, and only then
 	// does the default apply. A plain bool could not tell "turned it off" from
 	// "never touched it", since omitempty drops a false entirely.
-	TelWatch *bool `json:"telWatch,omitempty"`
+	TelWatch     *bool  `json:"telWatch,omitempty"`
+	TelQuerySize string `json:"telQuerySize,omitempty"`
 	// TelLastServer is the config the Telegram session was last connected on,
 	// so opening the app can go straight back to it. In memory it would be lost
 	// on every client restart, which is exactly when getting back on matters.
@@ -262,6 +263,9 @@ type Server struct {
 	dataDir string
 	port    int
 	host    string
+
+	backupRestoreMu sync.Mutex // Serialize session replacement and account deduplication during restore.
+
 	// password gates every request with HTTP Basic when set; empty means no
 	// auth. On desktop the user chooses it (--password). On a phone the bind
 	// layer generates one per launch and hands it to its own WebView, because
@@ -382,7 +386,12 @@ type Server struct {
 	chat *chatHub
 	// tel is the MTProto-over-DNS bridge ("Tel" tab). Separate from chat: a
 	// different protocol, a different account, and the relay never holds keys.
-	tel *telHub
+	tel                 *telHub
+	attachmentSlotsOnce sync.Once
+	attachmentSlots     chan struct{}
+	telAccountsMu       sync.Mutex
+	telAccountsCtx      context.Context
+	telHubs             map[string]*telHub
 
 	// newMsgMu guards newMsgHandler, an optional callback the background chat
 	// poll loop invokes when it finds new messages. The mobile bind layer wires
@@ -618,7 +627,9 @@ func (s *Server) serve(ln net.Listener) error {
 	mux.HandleFunc("/api/chat/messages", s.handleChatMessages)
 	mux.HandleFunc("/api/chat/setserver", s.handleChatSetServer)
 	mux.HandleFunc("/api/chat/send", s.handleChatSend)
+	mux.HandleFunc("/api/tel/accounts", s.handleTelAccounts)
 	mux.HandleFunc("/api/tel/info", s.handleTelInfo)
+	mux.HandleFunc("/api/tel/query-size", s.handleTelQuerySize)
 	mux.HandleFunc("/api/tel/connect", s.handleTelConnect)
 	mux.HandleFunc("/api/tel/disconnect", s.handleTelDisconnect)
 	mux.HandleFunc("/api/tel/credentials", s.handleTelCredentials)
@@ -628,6 +639,7 @@ func (s *Server) serve(ln net.Listener) error {
 	mux.HandleFunc("/api/tel/members", s.handleTelMembers)
 	mux.HandleFunc("/api/tel/history", s.handleTelHistory)
 	mux.HandleFunc("/api/tel/send", s.handleTelSend)
+	mux.HandleFunc("/api/tel/upload", s.handleTelUpload)
 	mux.HandleFunc("/api/tel/delete", s.handleTelDelete)
 	mux.HandleFunc("/api/tel/resolve", s.handleTelResolve)
 	mux.HandleFunc("/api/tel/read", s.handleTelRead)
@@ -645,6 +657,7 @@ func (s *Server) serve(ln net.Listener) error {
 	mux.HandleFunc("/api/tel/status", s.handleTelStatus)
 	mux.HandleFunc("/api/tel/typing", s.handleTelTyping)
 	mux.HandleFunc("/api/tel/direct", s.handleTelDirect)
+	mux.HandleFunc("/api/tel/attachment", s.handleTelAttachment)
 	mux.HandleFunc("/api/tel/edit", s.handleTelEdit)
 	mux.HandleFunc("/api/tel/delete-messages", s.handleTelDeleteMessages)
 	mux.HandleFunc("/api/tel/forward", s.handleTelForward)
@@ -750,6 +763,7 @@ func (s *Server) Shutdown() {
 	if srv != nil {
 		_ = srv.Close()
 	}
+	s.drainAttachmentJobs()
 }
 
 // sameOriginGuard refuses what another web page makes the browser send here --
@@ -1076,7 +1090,7 @@ func (s *Server) initFetcher() error {
 		s.chat.reset(ctx)
 		// A fetcher rebuild invalidates the tunnel under the bridge, so the
 		// Tel hub drops its connection and takes the new lifetime context.
-		s.tel.reset(ctx)
+		s.resetTelHubs(ctx)
 	}
 	return nil
 }

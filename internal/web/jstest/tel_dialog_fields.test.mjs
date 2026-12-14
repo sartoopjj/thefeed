@@ -24,7 +24,7 @@ const fields = [...dialogStruct.matchAll(/`json:"([a-zA-Z]+)[,"]/g)].map(m => m[
 ok('found the Dialog fields', fields.length >= 7);
 
 // The else-branch that refreshes a row already held.
-const merge = src.match(/var cur = telState\.dialogs\[byKey\[k\]\];[\s\S]*?if \(d\.preview\) cur\.preview = d\.preview;/)[0];
+const merge = src.match(/var cur = telState\.dialogs\[byKey\[k\]\];[\s\S]*?cur\.preview\s*=[^;]*;/)[0];
 
 for (const f of fields) {
   // peer is handled by name; the rest must each be assigned.
@@ -48,6 +48,8 @@ ok('a channel muted on another device goes quiet here', after.muted === true);
 // And unmuting travels too, or a channel un-silenced elsewhere stays silent.
 const row2 = Object.assign({}, after);
 ok('and unmuting travels back', applyMerge(row2, Object.assign({}, fresh, { muted: false })).muted === false);
+
+ok('a deleted preview clears on refresh', !applyMerge(row, {peer: fresh.peer, topMsg: 0}).preview);
 
 console.log(`${pass} passed, ${fail} failed  (${fields.length} fields: ${fields.join(', ')})`);
 process.exit(fail ? 1 : 0);

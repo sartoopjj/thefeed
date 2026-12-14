@@ -41,7 +41,7 @@ function world({ cached, live, busy = false, about = {}, peer = { kind: 'channel
     paints: [],
   };
   const api = new Function('telState', 'telT', 'telEsc', 'telSafeText', 'telPeerKey', 'telRender', 'document',
-    'telFetch', 'telCallQuiet', 'telBgOp', 'telWhenIdle', body)(
+    'telFetch', 'telCallQuiet', 'telBgOp', 'telWhenIdle', 'telFileTransfer', body)(
     st, (k) => '[' + k + ']', esc, (x) => String(x), (p) => p.kind + ':' + p.id, () => log.push('render'), doc,
     async (url) => { log.push('GET'); return w.cached; },
     async (url, b, signal) => { log.push('POST ' + JSON.stringify(b)); w.signal = signal;
@@ -49,7 +49,7 @@ function world({ cached, live, busy = false, about = {}, peer = { kind: 'channel
       return w.live; },
     async (label, fn) => { if (st.busy || st.bg) return null; st.bg = true; log.push('step ' + label);
       w.paints.push(slot.innerHTML); try { return await fn(); } finally { st.bg = false; } },
-    () => (st.busy || st.bg) ? new Promise((r) => waiters.push(r)) : Promise.resolve());
+    () => (st.busy || st.bg) ? new Promise((r) => waiters.push(r)) : Promise.resolve(), () => w.transfer || null);
   w.api = api;
   // As telPeerProfile does: the sheet is drawn from what the page holds, then
   // brought up to date.
@@ -205,6 +205,13 @@ eq('a new account starts with no descriptions', /telState\.about = \{\}/.test(gr
 // Opening a chat still costs only a channel's member step: a description or
 // bio is never read for a chat nobody opened the info of.
 eq('opening a chat does not read the description', /about: true|telProfileAbout/.test(grab('telOpenPeer') + grab('telFetchMembers')), false);
+
+{
+  const w = world({});
+  w.transfer = {label: 'Uploading file'};
+  await w.open();
+  eq('profile uses only its local cache while a file is uploading', w.log.filter(s=>s.startsWith('POST')), []);
+}
 
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

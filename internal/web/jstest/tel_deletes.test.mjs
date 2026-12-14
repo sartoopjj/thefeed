@@ -28,6 +28,14 @@ const drop = new Function(fn('telDropDeleted') + '; return telDropDeleted;')();
   eq('no list at all is fine', drop(th, undefined), 0);
 }
 
+{
+  const th = { msgs: [{ id: 5 }] };
+  const merge = new Function(fn('telMergeMessages') + '; return telMergeMessages;')();
+  drop(th, [5]);
+  merge(th, [{ id: 5 }, { id: 6 }], true);
+  eq('a stale history response cannot resurrect a deleted message', th.msgs.map(m => m.id), [6]);
+}
+
 const visible = new Function('telSearchFor', fn('telVisibleMessages') + '; return telVisibleMessages;')(() => '');
 {
   const now = Date.now() / 1000;

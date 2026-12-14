@@ -7,9 +7,14 @@ import (
 	cryptoRand "crypto/rand"
 	"encoding/base64"
 	"io"
+	"math/rand"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 
 	"github.com/sartoopjj/thefeed/internal/protocol"
 	"github.com/sartoopjj/thefeed/internal/server"
@@ -52,6 +57,22 @@ func (d *echoDC) addr() string { return d.ln.Addr().String() }
 // the piece neither the protocol tests nor the relay tests cover -- they each
 // stub the other side.
 func TestMTProtoTunnelEndToEndOverDNS(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		drop, high int
+	}{
+		{"clean", 0, 0}, {"loss3", 3, 1000}, {"loss10", 10, 1000}, {"liveProfile", 10, 800},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testTunnelDNS(t, tc.drop, tc.high, 0, protocol.QuerySingleLabel) })
+	}
+}
+
+func TestAutoLimitedDNS(t *testing.T) {
+	t.Run("standard", func(t *testing.T) { testTunnelDNS(t, 3, 800, protocol.ChatCellPlainSize, protocol.QuerySingleLabel) })
+	t.Run("compact", func(t *testing.T) { testTunnelDNS(t, 10, 800, mtpCompact, protocol.QueryMultiLabel) })
+}
+
+func testTunnelDNS(t *testing.T, drop, high, limit int, mode protocol.QueryEncoding) {
 	const passphrase = "mtp-e2e-pass"
 	const feedDomain = "t.example.com"
 	const mtpDomain = "m.example.com"
@@ -116,6 +137,48 @@ func TestMTProtoTunnelEndToEndOverDNS(t *testing.T) {
 	f.SetScatter(1)
 	f.SetTimeout(3 * time.Second)
 	f.SetNoiseDisabled(true)
+	// Scale dnslag delays by 100 for CI. Allow scheduling slack on busy builders.
+	var mu sync.Mutex
+	var queries, lost, blocked int
+	maxName := 0
+	if limit > 0 {
+		f.SetQueryMode(mode)
+		name, e := protocol.EncodeChatCell(qk, mode, [protocol.ChatSelectorSize]byte{}, 0, make([]byte, limit+protocol.ChatSealTagSize), mtpDomain)
+		if e != nil {
+			t.Fatal(e)
+		}
+		maxName = len(strings.TrimSuffix(name, "."))
+	}
+	rng := rand.New(rand.NewSource(42))
+	exchange := f.exchangeFn
+	if high > 0 {
+		f.SetTimeout(100 * time.Millisecond)
+		f.exchangeFn = func(ctx context.Context, m *dns.Msg, addr string) (*dns.Msg, time.Duration, error) {
+			mu.Lock()
+			queries++
+			delay := time.Duration(100+rng.Intn(high-100)) * time.Millisecond / 100
+			swallow := rng.Intn(100) < drop
+			name := strings.TrimSuffix(m.Question[0].Name, ".")
+			if maxName > 0 && strings.HasSuffix(name, "."+mtpDomain) && len(name) > maxName {
+				blocked++
+				swallow = true
+			}
+			if swallow {
+				lost++
+			}
+			mu.Unlock()
+			if swallow {
+				<-ctx.Done()
+				return nil, 0, ctx.Err()
+			}
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			}
+			return exchange(ctx, m, addr)
+		}
+	}
 	f.Start(ctx)
 
 	// Discover the tunnel the way a real client does: fetch the signed
@@ -143,7 +206,7 @@ func TestMTProtoTunnelEndToEndOverDNS(t *testing.T) {
 		t.Fatalf("discovered domain %q, want %q", info.Domains[0], mtpDomain)
 	}
 
-	sess, err := NewMTProtoSessionOn(f, info, protocol.ChatCellPlainSize)
+	sess, err := NewMTProtoSessionOn(f, info, MTProtoAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,8 +229,9 @@ func TestMTProtoTunnelEndToEndOverDNS(t *testing.T) {
 		t.Fatal("session not live after handshake")
 	}
 
-	conn, err := DialTunnel(ctx, sess.Exchange, dcID, TunnelOptions{
-		Chunk:       sess.Chunk(),
+	started := time.Now()
+	conn, err := sess.DialTunnel(ctx, dcID, TunnelOptions{
+		Window:      30,
 		IdlePoll:    50 * time.Millisecond,
 		MaxIdlePoll: 500 * time.Millisecond,
 	})
@@ -179,7 +243,11 @@ func TestMTProtoTunnelEndToEndOverDNS(t *testing.T) {
 	// A message longer than one cell, so fragmentation and the ARQ both run.
 	// Carried in the framing the tunnel is built for: message boundaries are
 	// what tell the relay when to deliver.
-	body := make([]byte, 4*(3*sess.Chunk()/4+2))
+	size := 4096
+	if limit > 0 {
+		size = 256
+	}
+	body := make([]byte, size)
 	if _, err := cryptoRand.Read(body); err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +266,14 @@ func TestMTProtoTunnelEndToEndOverDNS(t *testing.T) {
 		}
 	}
 
+	mu.Lock()
+	if high > 0 {
+		t.Logf("%d bytes in %v, %d queries including setup, %d dropped (%d over length cap)", size, time.Since(started), queries, lost, blocked)
+	}
+	if limit > 0 && (blocked == 0 || lost <= blocked || sess.Chunk() > protocol.MTPChunkSize(limit)) {
+		t.Error("length cap, independent packet loss or fallback not exercised")
+	}
+	mu.Unlock()
 	if active, _ := relay.Stats(); active != 1 {
 		t.Fatalf("relay reports %d active tunnels, want 1", active)
 	}

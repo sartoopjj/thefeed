@@ -379,6 +379,7 @@
     }
 
     .media-lightbox-close {
+      z-index: 1;
       position: absolute;
       top: 12px;
       right: 12px;
@@ -400,6 +401,7 @@
     }
 
     .media-lightbox-speed {
+      z-index: 1;
       position: absolute;
       top: 16px;
       right: 64px;

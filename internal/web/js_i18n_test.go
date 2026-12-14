@@ -493,7 +493,7 @@ func TestJSTelegramDialogListKeepsRows(t *testing.T) {
 	if err != nil {
 		t.Skip("node not installed")
 	}
-	for _, f := range []string{"jstest/tel_reload_keeps_rows.test.mjs", "jstest/tel_more_cursor.test.mjs", "jstest/tel_members.test.mjs", "jstest/tel_quiet_progress.test.mjs", "jstest/tel_header_buttons.test.mjs", "jstest/tel_dialog_order.test.mjs", "jstest/tel_profile.test.mjs", "jstest/tel_about.test.mjs", "jstest/tel_login.test.mjs"} {
+	for _, f := range []string{"jstest/tel_reload_keeps_rows.test.mjs", "jstest/tel_more_cursor.test.mjs", "jstest/tel_members.test.mjs", "jstest/tel_quiet_progress.test.mjs", "jstest/tel_header_buttons.test.mjs", "jstest/tel_attachment_range.test.mjs", "jstest/tel_dialog_order.test.mjs", "jstest/tel_profile.test.mjs", "jstest/tel_about.test.mjs", "jstest/tel_query_size.test.mjs", "jstest/tel_login.test.mjs"} {
 		out, err := exec.Command(node, f).CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s failed:\n%s", f, out)

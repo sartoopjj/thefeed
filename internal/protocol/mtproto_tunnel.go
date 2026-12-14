@@ -43,6 +43,9 @@ const (
 	// all: it closes the connection before the first message is through.
 	// Fields: upSeq(2) ‖ downAck(2) ‖ chunk. Reply: the data reply.
 	MTPOpDataEnd = 5
+	// MTPOpRead requests a specific downstream slice while acknowledging
+	// only the contiguous prefix. Both offsets are uint16 stream positions.
+	MTPOpRead = 6
 )
 
 // Tunnel reply status codes.
@@ -63,6 +66,15 @@ const (
 	// MTPStatusBadDC means the requested DC is not a known Telegram DC. The
 	// server dials nothing else, so it can never be used as an open proxy.
 	MTPStatusBadDC = 6
+)
+
+const (
+	// OPEN byte 2, bit 0: request and confirm indexed reads. A legacy
+	// request has zero padding here and a legacy reply has no flags byte.
+	MTPReadWindowFlag = 1
+	// Keep every outstanding offset within the unambiguous half of uint16.
+	MTPMaxReadWindow = (1<<15 - 1) / MTPDownSlice
+	MTPDownSlice     = 580
 )
 
 const (
@@ -178,12 +190,21 @@ func BuildMTPPoll(downAck uint16) []byte {
 	return b
 }
 
+// BuildMTPRead requests a slice starting at start without acknowledging it.
+func BuildMTPRead(ack, start uint16) []byte {
+	b := append(BuildMTPPoll(ack), 0, 0)
+	b[0] = MTPOpRead
+	binary.BigEndian.PutUint16(b[MTPPollHeader:], start)
+	return b
+}
+
 // MTPRequest is a parsed DATA or POLL request.
 type MTPRequest struct {
-	Op      byte
-	UpSeq   uint16 // DATA only
-	DownAck uint16
-	Chunk   []byte // DATA only
+	Op        byte
+	UpSeq     uint16 // DATA only
+	DownAck   uint16
+	DownStart uint16 // READ only
+	Chunk     []byte // DATA only
 }
 
 // ParseMTPRequest parses a DATA or POLL request.
@@ -197,6 +218,11 @@ func ParseMTPRequest(pt []byte) (*MTPRequest, error) {
 			return nil, errMTPShort
 		}
 		return &MTPRequest{Op: MTPOpPoll, DownAck: binary.BigEndian.Uint16(pt[1:])}, nil
+	case MTPOpRead:
+		if len(pt) < MTPPollHeader+MTPSeqSize {
+			return nil, errMTPShort
+		}
+		return &MTPRequest{Op: MTPOpRead, DownAck: binary.BigEndian.Uint16(pt[1:]), DownStart: binary.BigEndian.Uint16(pt[MTPPollHeader:])}, nil
 	case MTPOpData, MTPOpDataEnd:
 		if len(pt) < MTPDataHeader {
 			return nil, errMTPShort

@@ -1,11 +1,11 @@
 package web
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,7 +41,9 @@ type backupSections struct {
 	// device key never leaves the device and a restore works on any machine --
 	// shipping the sealed bytes instead would hand the next device a file it
 	// has no key for, which now reads as "start fresh", i.e. a silent logout.
-	TelegramCache []byte `json:"telegramCache,omitempty"`
+	TelegramCache       []byte                  `json:"telegramCache,omitempty"`
+	TelegramAccounts    []backupTelegramAccount `json:"telegramAccounts,omitempty"`
+	TelegramCacheDigest []byte                  `json:"telegramCacheDigest,omitempty"`
 }
 
 type backupMediaBlob struct {
@@ -123,17 +125,32 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 			sec.BgImage = raw
 		}
 	}
-	if want["telegram"] {
-		// Through the sealing layer, so what lands in the backup is the session
-		// itself rather than ciphertext only this device can open.
-		if plain, err := s.tel.sessionFile().LoadSession(r.Context()); err == nil {
-			sec.Telegram = plain
+	if want["telegram"] || want["telegramCache"] {
+		// Read both sections under the same session lock. A cache without
+		// an account fingerprint cannot be restored safely on another device.
+		primary := s.tel
+		primary.sessMu.Lock()
+		sessionData, err := primary.sessionFile().LoadSession(r.Context())
+		if err == nil {
+			if want["telegram"] {
+				sec.Telegram = sessionData
+			}
+			if want["telegramCache"] {
+				if digest, e := telegramSessionDigest(sessionData); e == nil {
+					if plain, e := primary.store().export(); e == nil {
+						sec.TelegramCache = plain
+						sec.TelegramCacheDigest = digest[:]
+					}
+				}
+			}
 		}
-	}
-	if want["telegramCache"] {
-		if plain, err := s.tel.store().export(); err == nil {
-			sec.TelegramCache = plain
+		primary.sessMu.Unlock()
+		accounts, err := s.collectTelegramAccounts(r.Context(), want["telegram"], want["telegramCache"])
+		if err != nil {
+			http.Error(w, "could not export Telegram accounts", http.StatusInternalServerError)
+			return
 		}
+		sec.TelegramAccounts = accounts
 	}
 
 	payload := backupPayload{
@@ -332,12 +349,16 @@ func buildBackupPreview(p *backupPayload) map[string]any {
 	if len(p.Sections.BgImage) > 0 {
 		out["bgImage"] = map[string]any{"bytes": len(p.Sections.BgImage)}
 	}
-	if len(p.Sections.Telegram) > 0 {
-		// Byte count only: never echo any of the auth key back.
-		out["telegram"] = map[string]any{"bytes": len(p.Sections.Telegram)}
+	sessionBytes, cacheBytes := len(p.Sections.Telegram), len(p.Sections.TelegramCache)
+	for _, account := range p.Sections.TelegramAccounts {
+		sessionBytes += len(account.Session)
+		cacheBytes += len(account.Cache)
 	}
-	if len(p.Sections.TelegramCache) > 0 {
-		out["telegramCache"] = map[string]any{"bytes": len(p.Sections.TelegramCache)}
+	if sessionBytes > 0 {
+		out["telegram"] = map[string]any{"bytes": sessionBytes}
+	}
+	if cacheBytes > 0 {
+		out["telegramCache"] = map[string]any{"bytes": cacheBytes}
 	}
 
 	return out
@@ -401,6 +422,13 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if want["telegram"] && p.Sections.validateTelegramSessions() != nil {
+		http.Error(w, "invalid Telegram session in backup", http.StatusBadRequest)
+		return
+	}
+
+	s.backupRestoreMu.Lock()
+	defer s.backupRestoreMu.Unlock()
 	needUnlocked := (want["saved"] && p.Sections.Saved != nil) ||
 		(want["savedMedia"] && len(p.Sections.SavedMedia) > 0)
 	if needUnlocked && s.savedCrypto != nil && s.savedCrypto.locked {
@@ -433,17 +461,56 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		_ = os.WriteFile(filepath.Join(s.dataDir, "bg_image"), p.Sections.BgImage, 0o600)
 	}
 	if want["telegram"] && len(p.Sections.Telegram) > 0 {
-		// Restoring a session makes this device that Telegram account, so it is
-		// written back THROUGH the sealing layer: sealed under this device's
-		// own key, never left as plaintext on disk.
-		if err := s.tel.sessionFile().StoreSession(r.Context(), p.Sections.Telegram); err != nil {
-			log.Printf("backup: restoring the Telegram session failed: %v", err)
+		h := s.tel
+		// The old live client must not write its auth key or cached messages
+		// over the restored account. Treat session replacement as a sign-out
+		// locally, without revoking either Telegram session remotely.
+		h.endSessions()
+		h.wipes.Add(1)
+		h.disconnect()
+		if err := h.clearCache(); err != nil {
+			http.Error(w, "could not clear the previous Telegram cache", http.StatusInternalServerError)
+			return
 		}
+		h.sessMu.Lock()
+		err := h.sessionFile().StoreSession(r.Context(), p.Sections.Telegram)
+		h.sessMu.Unlock()
+		if err != nil {
+			http.Error(w, "could not restore the primary Telegram session", http.StatusInternalServerError)
+			return
+		}
+		h.rememberAuthorized(true)
 	}
+	primaryCacheSkipped := 0
 	if want["telegramCache"] && len(p.Sections.TelegramCache) > 0 {
-		s.tel.store().importFrom(p.Sections.TelegramCache)
+		primary := s.tel
+		primary.sessMu.Lock()
+		expected := p.Sections.TelegramCacheDigest
+		// Older backups can prove ownership only through a paired session.
+		if len(expected) == 0 {
+			if paired, err := telegramSessionDigest(p.Sections.Telegram); err == nil {
+				expected = paired[:]
+			}
+		}
+		raw, e := primary.sessionFile().LoadSession(r.Context())
+		digest, valid := telegramSessionDigest(raw)
+		match := e == nil && valid == nil && bytes.Equal(digest[:], expected)
+		if match {
+			primary.store().importFrom(p.Sections.TelegramCache)
+		} else {
+			primaryCacheSkipped = 1
+		}
+		primary.sessMu.Unlock()
 	}
-
+	if want["telegram"] || want["telegramCache"] {
+		skipped, err := s.restoreTelegramAccounts(r.Context(), p.Sections.TelegramAccounts, want["telegram"], want["telegramCache"])
+		if err != nil {
+			http.Error(w, "could not restore Telegram accounts", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "telegramCachesSkipped": skipped + primaryCacheSkipped})
+		return
+	}
 	writeJSON(w, map[string]any{"ok": true})
 }
 

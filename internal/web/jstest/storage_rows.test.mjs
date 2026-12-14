@@ -42,5 +42,40 @@ for (const id of ids) {
   }
 }
 
+const budgetField = { value: '' };
+const rows = { textContent: '' };
+const total = { textContent: '' };
+const requests = [];
+const toasts = [];
+let responseOK = true;
+const settings = new Function('document', 'fetch', 'showToast', 't', 'fmtBytes',
+  js.slice(js.indexOf('function loadCacheStats('), js.indexOf('function toggleResolverBankInfo(')) +
+    'return {loadCacheStats, clearOneCache, saveCacheBudget};')(
+  { getElementById: id => ({storageBudgetInput: budgetField, storageCacheList: rows, storageTotalEl: total})[id] },
+  async (path, opts) => {
+    requests.push({path, body: opts && JSON.parse(opts.body)});
+    return {ok: responseOK, json: async () => ({budgetMB: 334, caches: []})};
+  }, key => toasts.push(key), key => key, value => String(value));
+
+for (const [digits, expected] of [[' ۳۳۴ ', 334], ['٣٣٥', 335], ['336', 336]]) {
+  budgetField.value = digits;
+  const before = requests.length;
+  await settings.saveCacheBudget();
+  ok('accept whole-number budget ' + digits, requests[before]?.body?.mb === expected);
+}
+const before = requests.length;
+budgetField.value = '334.5';
+await settings.saveCacheBudget();
+ok('reject fractional budget without sending it', requests.length === before && toasts.at(-1) === 'storage_budget_invalid');
+
+responseOK = false;
+await settings.loadCacheStats();
+ok('show stats failure in the storage panel', rows.textContent === 'storage_stats_failed' && total.textContent === '—');
+await settings.clearOneCache('telegram');
+ok('show clear failure', toasts.at(-1) === 'storage_clear_failed');
+budgetField.value = '۳۳۴';
+await settings.saveCacheBudget();
+ok('show save failure', toasts.at(-1) === 'storage_budget_save_failed');
+
 console.log(`${pass} passed, ${fail} failed  (${ids.length} caches: ${ids.join(', ')})`);
 process.exit(fail ? 1 : 0);

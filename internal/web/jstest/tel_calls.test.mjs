@@ -28,27 +28,28 @@ eq('no call hands telCall a body telPost already wrapped',
 const sent = [];
 const peer = { kind: 'channel', id: 42, accessHash: 7 };
 const dialog = { peer, muted: false };
-const api = new Function('telDialogFor', 'telRender', 'telReason', 'telT', 'telState', 'fetch',
+const api = new Function('telDialogFor', 'telRender', 'telReason', 'telT', 'telState', 'fetch', 'telPageAccount',
   fn('telPost') + fn('telFetch') + fn('telCall') + fn('telToggleMute') + '; return telToggleMute;',
 )(() => dialog, () => {}, () => 'err', (k) => k, { error: '' },
   async (url, opts) => {
-    sent.push({ url, body: opts && JSON.parse(opts.body) });
+    sent.push({ url, body: opts && JSON.parse(opts.body), account: opts.headers.get('X-Tel-Account') });
     return { ok: true, status: 200, json: async () => ({ ok: true, muted: true }) };
-  });
+  }, '0123456789abcdef');
 
 await api('channel:42');
 eq('the mute request carries the conversation and the setting',
   sent.map((s) => s.body), [{ peer, muted: true }]);
+eq('the request stays scoped to the page account', sent.map((s) => s.account), ['0123456789abcdef']);
 eq('and the switch stays where it was flipped', dialog.muted, true);
 
-// --- the shared-key warning ----------------------------------------------------
+// --- the optional credentials action ------------------------------------------
 {
-  const banner = new Function('telEsc', 'telT', fn('telDefaultCredsBanner') + '; return telDefaultCredsBanner;')(
+  const button = new Function('telEsc', 'telT', fn('telOwnCredentialsButton') + '; return telOwnCredentialsButton;')(
     (x) => x, (k) => '[' + k + ']');
-  eq('the shared key in use: warn and offer the user\'s own',
-    /\[tel_default_creds_warn\][\s\S]*telEditCredentials\(\)[\s\S]*\[tel_use_own_creds\]/.test(banner({ defaultCredentials: true })), true);
-  eq('the user\'s own key in use: no warning', banner({ defaultCredentials: false }), '');
-  eq('no info yet: no warning', banner(null), '');
+  eq('the default credentials in use: offer the user\'s own',
+    /telEditCredentials\(\)[\s\S]*\[tel_use_own_creds\]/.test(button({ defaultCredentials: true })), true);
+  eq('the user\'s own key in use: no action', button({ defaultCredentials: false }), '');
+  eq('no info yet: no action', button(null), '');
   const creds = fn('telRenderCredentials');
   eq('back-to-default is offered only when the build has one and it is not in use',
     /info\.defaultAvailable && !info\.defaultCredentials/.test(creds), true);

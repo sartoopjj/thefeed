@@ -20,20 +20,26 @@ const eq = (name, got, want) => {
 
 // Run the real branch out of tel.js, so loosening it fails these cases.
 // The real branch out of tel.js, so loosening it fails these cases.
-const block = src.match(/var sent = info\.sentCells[\s\S]*?\n  \} else if \(running\) \{[\s\S]*?\n  \}/)[0];
-const run = (info, running) => new Function(
-  'info', 'running', 'telT', 'telFmtBytes',
+const block = src.match(/var showTunnelCounters[\s\S]*?\n  \} else if \(running\) \{[\s\S]*?\n  \}/)[0];
+const run = (info, running, telState = {}) => new Function(
+  'info', 'running', 'telT', 'telFmtBytes', 'telAboutCtl', 'telState',
   'var label = ""; ' + block + '; return { label: label, pct: pct };',
-)(info, running, k => k, n => n + 'B');
+)(info, running, k => k, n => n + 'B', null, telState);
 
 // --- going out: a count with a known end -----------------------------------
 
 // The counter is cells the relay has ACKNOWLEDGED, so it is real progress and
 // it has a total: the user can see how far along the upload is.
+eq('prefers response bytes when an outbound request is still in flight',
+  run({ sentCells: 14, totalCells: 67, downLeft: 1200 }, true),
+  { label: ' · tel_receiving', pct: 0 });
 eq('counts acknowledged cells while uploading',
   run({ sentCells: 3, totalCells: 10 }, true), { label: ' · tel_of_queries', pct: 30 });
 eq('and fills the bar with it',
   run({ sentCells: 9, totalCells: 10 }, true).pct, 90);
+eq('thread refresh does not attribute another request’s cells to itself',
+  run({ sentCells: 818, totalCells: 1492 }, true, { busy: true, busyLabel: 'tel_refreshing' }),
+  { label: ' · tel_awaiting_reply', pct: 0 });
 
 // --- coming back: what is left, because there is no total ------------------
 

@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -40,7 +41,8 @@ const (
 )
 
 type telThreadEntry struct {
-	Msgs []tgbridge.Message `json:"msgs"`
+	Msgs       []tgbridge.Message `json:"msgs"`
+	ChannelPTS int                `json:"channelPts,omitempty"`
 	// Deleted are ids this channel or supergroup deleted (see ApplyDeletes).
 	Deleted []int `json:"deleted,omitempty"`
 	// Touched orders eviction: the least recently read thread goes first.
@@ -48,9 +50,12 @@ type telThreadEntry struct {
 }
 
 type telCacheData struct {
-	Version int                       `json:"version"`
-	Dialogs []tgbridge.Dialog         `json:"dialogs,omitempty"`
-	Threads map[string]telThreadEntry `json:"threads,omitempty"`
+	Partials    map[string]telAttachmentEntry `json:"partials,omitempty"`
+	Attachments map[string]telAttachmentEntry `json:"attachments,omitempty"`
+	Identity    telIdentity                   `json:"identity,omitzero"`
+	Version     int                           `json:"version"`
+	Dialogs     []tgbridge.Dialog             `json:"dialogs,omitempty"`
+	Threads     map[string]telThreadEntry     `json:"threads,omitempty"`
 	// DialogsComplete records that Telegram itself said there is no page
 	// after the last one we fetched. It is the ONLY reliable end marker:
 	// DialogTotal counts every dialog the account has, including rows this
@@ -109,11 +114,12 @@ const telMembersFor = 24 * time.Hour
 const telInfoMax = 500
 
 type telCache struct {
-	mu   sync.Mutex
-	path string
-	tc   *telCrypto
-	data telCacheData
-	seq  int64 // monotonic stand-in for a clock, for eviction order
+	pendingAttachments map[string]*telAttachmentEntry
+	mu                 sync.Mutex
+	path               string
+	tc                 *telCrypto
+	data               telCacheData
+	seq                int64 // monotonic stand-in for a clock, for eviction order
 	// blockEdits counts local blocklist changes (see BlockEdits).
 	blockEdits uint64
 }
@@ -128,10 +134,14 @@ func telCachePath(dir string) string { return filepath.Join(dir, "cache.bin") }
 // cache that cannot be read is a cache that has to be refilled, which costs
 // queries and nothing else.
 func loadTelCache(dir string) *telCache {
+	return loadTelCacheWithKey(dir, dir)
+}
+
+func loadTelCacheWithKey(dir, keyDir string) *telCache {
 	c := &telCache{path: telCachePath(dir)}
 	c.data = telCacheData{Version: telCacheVersion, Threads: map[string]telThreadEntry{}}
 
-	tc, err := loadTelCrypto(dir)
+	tc, err := loadTelCrypto(keyDir)
 	if err != nil {
 		log.Printf("tel cache: no key (%v) — running without a cache", err)
 		return c
@@ -157,6 +167,7 @@ func loadTelCache(dir string) *telCache {
 		data.Threads = map[string]telThreadEntry{}
 	}
 	c.data = data
+	c.cleanAttachmentFiles()
 	for _, t := range data.Threads {
 		if t.Touched > c.seq {
 			c.seq = t.Touched
@@ -176,24 +187,33 @@ func (c *telCache) save() {
 	c.saveLocked()
 }
 
-func (c *telCache) saveLocked() {
+func (c *telCache) saveLocked() bool {
 	if c.tc == nil {
-		return
+		return false
 	}
 	data, err := json.Marshal(c.data)
 	if err != nil {
-		return
+		return false
 	}
 	sealed, err := c.tc.seal(data)
 	if err != nil {
-		return // locked
+		return false // locked
 	}
 	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
-		return
+		return false
 	}
-	if err := writeFileAtomic(c.path, sealed, 0o600); err != nil {
+	// Partial records are flushed independently. Persist the sealed key
+	// with the same durability as our other key files before accepting bytes.
+	if len(c.data.Partials) > 0 {
+		err = writeKeyFile(c.path, sealed)
+	} else {
+		err = writeFileAtomic(c.path, sealed, 0600)
+	}
+	if err != nil {
 		log.Printf("tel cache: write failed: %v", err)
+		return false
 	}
+	return true
 }
 
 // Dialogs returns the cached chat list, newest activity first.
@@ -213,6 +233,9 @@ func (c *telCache) PutDialogs(ds []tgbridge.Dialog) {
 		return
 	}
 	c.mu.Lock()
+	for _, d := range ds {
+		c.checkAttachmentPeerLocked(d.Peer)
+	}
 	c.data.Dialogs = append([]tgbridge.Dialog(nil), ds...)
 	c.mu.Unlock()
 	c.save()
@@ -259,6 +282,7 @@ func (c *telCache) MergeDialogs(ds []tgbridge.Dialog) int {
 	}
 	added := 0
 	for _, d := range ds {
+		c.checkAttachmentPeerLocked(d.Peer)
 		if i, ok := have[telCacheKey(d.Peer)]; ok {
 			// Already listed: take the fresher row, since this page read it
 			// from Telegram just now. Its member count included: one this
@@ -390,6 +414,16 @@ func (c *telCache) MergeThread(key string, msgs []tgbridge.Message) {
 		if gone[m.ID] {
 			continue
 		}
+		// Older cached rows can be replayed without the document ID. Keep
+		// the ID learned locally only while every sticker descriptor agrees.
+		if old := byID[m.ID]; m.Media == tgbridge.MediaSticker && m.MediaID == 0 && old.Media == m.Media &&
+			old.EditDate == m.EditDate && old.Date == m.Date && old.MediaName == m.MediaName && old.MediaSize == m.MediaSize {
+			m.MediaID = old.MediaID
+			if m.MediaID == 0 {
+				m.MediaID = c.legacyStickerIDLocked(key, old)
+			}
+		}
+		c.checkAttachmentMessageLocked(key, m)
 		byID[m.ID] = m
 	}
 	merged := make([]tgbridge.Message, 0, len(byID))
@@ -402,7 +436,8 @@ func (c *telCache) MergeThread(key string, msgs []tgbridge.Message) {
 		merged = merged[len(merged)-telCacheMaxPerThread:]
 	}
 	c.seq++
-	c.data.Threads[key] = telThreadEntry{Msgs: merged, Touched: c.seq, Deleted: t.Deleted}
+	t.Msgs, t.Touched = merged, c.seq
+	c.data.Threads[key] = t
 	c.evictLocked()
 	c.mu.Unlock()
 	c.save()
@@ -431,6 +466,12 @@ func (c *telCache) ForgetPeer(keys []string) int {
 	}
 	c.data.Dialogs = kept
 	for k := range drop {
+		namespaces := c.attachmentNamespacesLocked(k)
+		if c.invalidateAttachmentsLocked(func(e *telAttachmentEntry) bool {
+			return slices.Contains(namespaces, attachmentNamespace(e.PeerKey, e.ChannelID))
+		}) {
+			removed++
+		}
 		if _, ok := c.data.Threads[k]; ok {
 			delete(c.data.Threads, k)
 			removed++
@@ -639,7 +680,10 @@ func (c *telCache) export() ([]byte, error) {
 	if len(c.data.Dialogs) == 0 && len(c.data.Threads) == 0 {
 		return nil, fmt.Errorf("tel cache: empty")
 	}
-	return json.Marshal(c.data)
+	data := c.data
+	data.Attachments = nil
+	data.Partials = nil
+	return json.Marshal(data)
 }
 
 // importFrom replaces the cache from a backup, re-sealing under THIS device's
@@ -658,6 +702,9 @@ func (c *telCache) importFrom(plain []byte) {
 		data.Threads = map[string]telThreadEntry{}
 	}
 	c.mu.Lock()
+	c.invalidateAttachmentsLocked(func(*telAttachmentEntry) bool { return true })
+	data.Attachments = nil
+	data.Partials = nil
 	c.data = data
 	// Pick the eviction clock back up past the restored threads, exactly as
 	// loading from disk does. Without it the counter restarts at zero while
@@ -749,6 +796,7 @@ func (c *telCache) bumpRow(p tgbridge.Peer, last tgbridge.Message, unread int) {
 	key := telCacheKey(p)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.checkAttachmentPeerLocked(p)
 	at := -1
 	for i := range c.data.Dialogs {
 		if telCacheKey(c.data.Dialogs[i].Peer) == key {
@@ -1074,12 +1122,25 @@ func (c *telCache) putInfo(key string, now time.Time, set func(*telMemberCount))
 // Forget drops everything: conversations, member counts, descriptions. Used
 // when the account signs out (the next account must not inherit the previous
 // one's conversations) and when the user clears the Telegram cache.
-func (c *telCache) Forget() {
+func (c *telCache) Forget() error {
 	if c == nil {
-		return
+		return nil
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.pendingAttachments {
+		c.revokeAttachmentLocked(k)
+	}
 	c.data = telCacheData{Version: telCacheVersion, Threads: map[string]telThreadEntry{}}
-	c.mu.Unlock()
-	_ = os.Remove(c.path)
+	return removeTelCache(c.path)
+}
+
+func removeTelCache(path string) error {
+	if err := os.RemoveAll(attachmentDir(path)); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

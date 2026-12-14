@@ -73,6 +73,7 @@ type Config struct {
 	// retries, all sessions together / one session; 0 = relay default.
 	MTProtoReplyBudget       int
 	MTProtoReplySessionBytes int
+	MTProtoCopyWaiters       int
 	// MTProtoDownKBPerMin throttles one tunnel's downstream traffic; 0 is
 	// uncapped. The relay carries opaque bytes, so volume is the only limit it
 	// can apply to a client that pulls files through it.
@@ -268,6 +269,7 @@ func (s *Server) Run(ctx context.Context) error {
 				MaxSessions:       s.cfg.MTProtoMaxSessions,
 				ReplyBudget:       s.cfg.MTProtoReplyBudget,
 				ReplySessionBytes: s.cfg.MTProtoReplySessionBytes,
+				CopyWaiters:       s.cfg.MTProtoCopyWaiters,
 				DownBytesPerMin:   s.cfg.MTProtoDownKBPerMin * 1024,
 				DialTimeout:       s.cfg.MTProtoDialTimeout,
 				TestDCs:           s.cfg.MTProtoTestDCs,

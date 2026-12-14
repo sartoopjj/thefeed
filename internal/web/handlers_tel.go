@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +21,6 @@ import (
 
 	"github.com/gotd/td/telegram"
 	"github.com/sartoopjj/thefeed/internal/client"
-	"github.com/sartoopjj/thefeed/internal/protocol"
 	"github.com/sartoopjj/thefeed/internal/telcreds"
 	"github.com/sartoopjj/thefeed/internal/tgbridge"
 )
@@ -83,8 +83,9 @@ func telDefaultAvailable() bool {
 
 // telHub owns the Telegram bridge for this backend.
 type telHub struct {
-	s   *Server
-	dir string
+	s         *Server
+	dir       string
+	accountID string
 
 	// signOuts counts sign-outs; a connection's session handle writes only
 	// while it is unchanged (guarded by sessMu).
@@ -128,14 +129,17 @@ type telHub struct {
 	// connectCancel aborts a connect in flight, so the user can give up
 	// instead of watching a counter they cannot stop.
 	connectCancel context.CancelFunc
+	connectWait   *telConnectWait
 	// unread is the watcher's last total; unreadSeen marks that a baseline
 	// exists, so the first check reports nothing.
 	unread     int
 	unreadSeen bool
 	// cache holds conversations and messages across restarts, sealed under the
 	// same key as the session. Built once on first use.
-	cacheOnce sync.Once
-	cache     *telCache
+	attachmentMu   sync.Mutex
+	attachmentJobs map[string]*telAttachmentJob
+	cacheMu        sync.Mutex
+	cache          *telCache
 	// lang is the UI language the page connected with, declared to Telegram
 	// so its own texts come back in it. Kept for automatic reconnects.
 	lang string
@@ -156,7 +160,8 @@ type telHub struct {
 	// ops counts user operations in flight. A keepalive exists to stop the
 	// connection going idle; an operation already proves it is not, and pinging
 	// across one costs queries it needs and can kill it outright.
-	ops atomic.Int64
+	ops           atomic.Int64
+	fileTransfers atomic.Int64
 	// lastCell is when one last went out, so a keepalive is only spent on a
 	// connection that is genuinely idle.
 	lastCell atomic.Int64
@@ -197,12 +202,21 @@ func (h *telHub) infoCachePath(cfg Config) string {
 	return filepath.Join(h.dir, "caps", safe+".json")
 }
 
+// Every account is protected by the same native passcode; only its
+// session and cache files live in a separate directory.
+func (h *telHub) keyDir() string {
+	if h.accountID != "" {
+		return h.s.telDir()
+	}
+	return h.dir
+}
+
 func (h *telHub) sessionFile() tgbridge.SessionFile {
 	f := tgbridge.SessionFile{Path: filepath.Join(h.dir, "session.json")}
 	// Sealed at rest: the session IS the Telegram auth key, so a copy of this
 	// file is the account. Loaded per call rather than cached, so turning a
 	// passcode on or off takes effect without a restart.
-	tc, err := loadTelCrypto(h.dir)
+	tc, err := loadTelCrypto(h.keyDir())
 	if err != nil {
 		log.Printf("tel: at-rest key unavailable (%v) — session left as it is on disk", err)
 		refuse := func([]byte) ([]byte, error) { return nil, err }
@@ -296,16 +310,45 @@ func (h *telHub) noteBlockedInterest(peer tgbridge.Peer) {
 
 // store returns the message cache, loading it the first time it is asked for.
 func (h *telHub) store() *telCache {
-	h.cacheOnce.Do(func() { h.cache = loadTelCache(h.dir) })
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.cache != nil && h.cache.tc != nil && h.cache.tc.locked {
+		if _, unlocked := recallTelKey(h.cache.tc.dir); unlocked {
+			h.cache = nil
+		}
+	}
+	if h.cache == nil {
+		h.cache = loadTelCacheWithKey(h.dir, h.keyDir())
+	}
 	return h.cache
+}
+
+// clearCache also works before the passcode is entered. Loading a cold store
+// here would bind it to a locked key for the rest of the process.
+func (h *telHub) clearCache() error {
+	h.attachmentMu.Lock()
+	defer h.attachmentMu.Unlock()
+	h.cancelAttachmentJobsLocked()
+	h.attachmentJobs = nil
+	h.cacheMu.Lock()
+	defer h.cacheMu.Unlock()
+	if h.cache != nil {
+		return h.cache.Forget()
+	}
+	return removeTelCache(telCachePath(h.dir))
 }
 
 // apiCredentials returns the user's own app id/hash, or the bundled default.
 // isDefault says which: the default must never be shown, logged or stored.
 func (h *telHub) apiCredentials() (id int, hash string, isDefault bool) {
-	pl, err := h.s.loadProfiles()
-	if err == nil && pl.TelAPIID > 0 && strings.TrimSpace(pl.TelAPIHash) != "" {
-		return pl.TelAPIID, strings.TrimSpace(pl.TelAPIHash), false
+	if h.accountID != "" {
+		a, _ := h.s.findTelAccount(h.accountID)
+		id, hash = a.APIID, a.APIHash
+	} else if pl, err := h.s.loadProfiles(); err == nil {
+		id, hash = pl.TelAPIID, pl.TelAPIHash
+	}
+	if hash = strings.TrimSpace(hash); id > 0 && hash != "" {
+		return id, hash, false
 	}
 	if id, hash, ok := telcreds.Open(telDefaultBlob); ok {
 		return id, hash, true
@@ -392,7 +435,9 @@ func (h *telHub) connect(ctx context.Context, cfg Config, nickname string, gen u
 	// tunnel when a new one is opened on it, and closes the old one itself, so
 	// a reconnect is now a single MTPOpen.
 	h.setPhase(telPhaseTunnel)
-	sess, err := client.NewMTProtoSessionOn(f, info, protocol.ChatCellPlainMax)
+	_, mode := h.querySettings()
+	budget := telQueryBudget(mode)
+	sess, err := client.NewMTProtoSessionOn(f, info, budget)
 	if err != nil {
 		return fail(err)
 	}
@@ -409,6 +454,31 @@ func (h *telHub) connect(ctx context.Context, cfg Config, nickname string, gen u
 		return fail(err)
 	}
 
+	openTunnel := func(dctx context.Context, cur *client.MTProtoSession, dc int) (*client.TunnelConn, error) {
+		return cur.DialTunnel(dctx, dc, client.TunnelOptions{
+			IdlePoll:    telIdlePoll,
+			MaxIdlePoll: telMaxIdlePoll,
+			// Cells in flight at once, from the config's own query rate: the
+			// setting that decides the speed also bounds the window.
+			Window:     cur.InFlight(),
+			OnProgress: h.recordProgress,
+		})
+	}
+	// A second DC needs the primary connection alive for auth.exportAuthorization.
+	// Opening it on the primary relay session would close that connection.
+	mediaDial := func(dctx context.Context, dc int) (net.Conn, error) {
+		mediaSession, err := client.NewMTProtoSessionOn(f, info, budget)
+		if err != nil {
+			return nil, err
+		}
+		mediaSession.SetOnQuery(h.countCell)
+		mediaSession.SetOnStep(h.recordStep)
+		if err := mediaSession.Handshake(dctx); err != nil {
+			return nil, err
+		}
+		return openTunnel(dctx, mediaSession, dc)
+	}
+
 	// gotd re-dials after the auth key and on every reconnect or migration.
 	var dialMu sync.Mutex
 	var prev *client.TunnelConn
@@ -421,7 +491,7 @@ func (h *telHub) connect(ctx context.Context, cfg Config, nickname string, gen u
 		// fails at once. Re-handshake rather than dial on a corpse, which is
 		// two queries now against a connection that never recovers.
 		if !sess.Live() {
-			ns, err := client.NewMTProtoSessionOn(f, info, protocol.ChatCellPlainMax)
+			ns, err := client.NewMTProtoSessionOn(f, info, budget)
 			if err != nil {
 				dialMu.Unlock()
 				return nil, err
@@ -444,15 +514,7 @@ func (h *telHub) connect(ctx context.Context, cfg Config, nickname string, gen u
 		}
 
 		h.setPhase(telPhaseTunnel)
-		c, err := client.DialTunnel(dctx, cur.Exchange, dc, client.TunnelOptions{
-			Chunk:       cur.Chunk(),
-			IdlePoll:    telIdlePoll,
-			MaxIdlePoll: telMaxIdlePoll,
-			// Cells in flight at once, from the config's own query rate: the
-			// setting that decides the speed also bounds the window.
-			Window:     cur.InFlight(),
-			OnProgress: h.recordProgress,
-		})
+		c, err := openTunnel(dctx, cur, dc)
 		if err != nil {
 			return nil, err
 		}
@@ -474,6 +536,7 @@ func (h *telHub) connect(ctx context.Context, cfg Config, nickname string, gen u
 		APIID:     apiID,
 		APIHash:   apiHash,
 		Dial:      dial,
+		MediaDial: mediaDial,
 		Session:   h.bridgeSession(),
 		NoUpdates: true, // the tunnel is scarce: fetch explicitly
 		// Must match the relay: a production client against a test DC dies
@@ -516,7 +579,7 @@ func (h *telHub) connect(ctx context.Context, cfg Config, nickname string, gen u
 	h.lastCfg, h.lastNick = cfg, nickname
 	h.mu.Unlock()
 	h.rememberResume(chatServerKey(cfg.Domain))
-	h.telSafeGo("keepalive", func() { h.keepAlive(runCtx, b) })
+	h.telSafeGo("keepalive", func() { h.keepAlive(runCtx, b, f) })
 	return nil
 }
 
@@ -614,12 +677,18 @@ func (h *telHub) currentPhase() string {
 
 // recordStep stores progress through a step whose length is known up front.
 func (h *telHub) recordStep(done, total int) {
+	if h.fileTransfers.Load() > 0 {
+		return
+	}
 	h.sentCells.Store(int64(done))
 	h.totalCells.Store(int64(total))
 }
 
 // recordProgress stores how far the current message has got, for the UI.
 func (h *telHub) recordProgress(p client.TunnelProgress) {
+	if h.fileTransfers.Load() > 0 {
+		return
+	}
 	h.downLeft.Store(int64(p.DownLeft))
 	// A poll carries no message of its own and so reports no total. Storing
 	// that would blank the meter between one message's cells, which read as the
@@ -647,8 +716,26 @@ func (h *telHub) idleFor() time.Duration {
 	return time.Since(time.Unix(0, last))
 }
 
+// Only compare local interface addresses in memory. An unavailable
+// interface list (e.g. on mobile) must not look like a network change.
+func telNetworkAddresses() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var result []string
+	for _, a := range addrs {
+		if ip, ok := a.(*net.IPNet); ok && ip.IP.IsGlobalUnicast() {
+			result = append(result, ip.IP.String())
+		}
+	}
+	slices.Sort(result)
+	return result
+}
+
 // keepAlive pings until the connection is replaced or the context ends.
-func (h *telHub) keepAlive(ctx context.Context, b *tgbridge.Bridge) {
+func (h *telHub) keepAlive(ctx context.Context, b *tgbridge.Bridge, f *client.Fetcher) {
+	addresses := telNetworkAddresses()
 	t := time.NewTicker(telKeepAlive)
 	defer t.Stop()
 	for {
@@ -664,6 +751,12 @@ func (h *telHub) keepAlive(ctx context.Context, b *tgbridge.Bridge) {
 		if !current {
 			return
 		}
+		next := telNetworkAddresses()
+		changed := len(next) > 0 && len(addresses) > 0 && !slices.Equal(addresses, next)
+		if len(next) > 0 {
+			addresses = next
+		}
+		f.RefreshTunnelPath(h.s.chatResolvers(), changed)
 		// Any traffic already reset Telegram's idle timer, so a ping now would
 		// only spend queries the user's own work needs. An operation in flight
 		// counts as traffic even between its cells: a login step waiting on
@@ -719,7 +812,7 @@ func (h *telHub) callBridgeOnce(ctx context.Context, retry bool, fn func(*tgbrid
 	if err == nil {
 		return nil
 	}
-	if !isDeadConnection(err) || !retry {
+	if ctx.Err() != nil || !isDeadConnection(err) || !retry {
 		return &bridgeErr{b, err}
 	}
 
@@ -739,8 +832,11 @@ func (h *telHub) callBridgeOnce(ctx context.Context, retry bool, fn func(*tgbrid
 	gen := h.connGen
 	h.mu.Unlock()
 	stop()
-	defer h.connectDone(gen)
-	if rerr := h.connect(ctx, cfg, nick, gen); rerr != nil {
+	rerr := h.connect(ctx, cfg, nick, gen)
+	if !h.connectDone(gen, rerr) {
+		return context.Canceled
+	}
+	if rerr != nil {
 		return rerr
 	}
 	b2, err2 := h.current()
@@ -764,6 +860,9 @@ func (e *bridgeErr) Error() string { return e.err.Error() }
 func (e *bridgeErr) Unwrap() error { return e.err }
 
 func (h *telHub) disconnect() {
+	h.attachmentMu.Lock()
+	defer h.attachmentMu.Unlock()
+	h.cancelAttachmentJobsLocked()
 	h.mu.Lock()
 	stop := h.detachLocked()
 	h.mu.Unlock()
@@ -779,6 +878,7 @@ func (h *telHub) detachLocked() func() {
 	// The attempt under way is over too; its own cleanup now stands down.
 	h.connecting, h.connectingKey = false, ""
 	h.connGen++
+	h.wakeConnectWaitersLocked(context.Canceled)
 	return func() {
 		// Abort a connect that is still running, too.
 		if connCancel != nil {
@@ -795,14 +895,28 @@ func (h *telHub) detachLocked() func() {
 
 // connectDone ends attempt gen, unless a newer one has taken over. Reports
 // whether gen was still the current attempt.
-func (h *telHub) connectDone(gen uint64) bool {
+func (h *telHub) connectDone(gen uint64, err error) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.connGen != gen {
 		return false
 	}
 	h.connecting, h.connectingKey, h.connectCancel = false, "", nil
+	h.wakeConnectWaitersLocked(err)
 	return true
+}
+
+type telConnectWait struct {
+	done chan struct{}
+	err  error
+}
+
+func (h *telHub) wakeConnectWaitersLocked(err error) {
+	if h.connectWait != nil {
+		h.connectWait.err = err
+		close(h.connectWait.done)
+		h.connectWait = nil
+	}
 }
 
 // beginOp starts a new user-visible operation.
@@ -826,6 +940,16 @@ func (h *telHub) endOp() {
 	if h.ops.Add(-1) < 0 {
 		h.ops.Store(0)
 	}
+}
+
+func (h *telHub) beginTransfer() {
+	h.fileTransfers.Add(1)
+	h.beginOp()
+}
+
+func (h *telHub) endTransfer() {
+	h.endOp()
+	h.fileTransfers.Add(-1)
 }
 
 // dropDeadBridge tears down a bridge whose transport is gone; gotd closes its
@@ -859,7 +983,8 @@ func isDeadConnection(err error) bool {
 	// again. Without this the hub kept a bridge that could not carry a single
 	// request while still reporting itself connected -- a link that says it is
 	// up while nothing, not even sending a message, gets through.
-	if errors.Is(err, tgbridge.ErrNotConnected) {
+	if errors.Is(err, tgbridge.ErrNotConnected) || errors.Is(err, client.ErrMTProtoSessionLost) ||
+		errors.Is(err, client.ErrTunnelLost) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -925,6 +1050,10 @@ func (h *telHub) resumeServer() string {
 		return ""
 	}
 	key := strings.TrimSpace(pl.TelLastServer)
+	if h.accountID != "" {
+		a, _ := h.s.findTelAccount(h.accountID)
+		key = a.LastServer
+	}
 	if key == "" {
 		return ""
 	}
@@ -945,6 +1074,10 @@ func (h *telHub) resumeServer() string {
 // belongs to an account, so a dropped connection does not look like a logout
 // and a dead key does not look like a login.
 func (h *telHub) rememberAuthorized(ok bool) {
+	if h.accountID != "" {
+		_ = h.editAccount(func(a *telAccount) { a.Authorized = ok })
+		return
+	}
 	h.s.profilesMu.Lock()
 	defer h.s.profilesMu.Unlock()
 	pl, err := h.s.loadProfiles()
@@ -957,12 +1090,20 @@ func (h *telHub) rememberAuthorized(ok bool) {
 
 // wasAuthorized reports the last confirmed answer.
 func (h *telHub) wasAuthorized() bool {
+	if h.accountID != "" {
+		a, _ := h.s.findTelAccount(h.accountID)
+		return a.Authorized
+	}
 	pl, err := h.s.loadProfiles()
 	return err == nil && pl.TelAuthorized
 }
 
 // rememberResume stores the config across restarts.
 func (h *telHub) rememberResume(key string) {
+	if h.accountID != "" {
+		_ = h.editAccount(func(a *telAccount) { a.LastServer = key })
+		return
+	}
 	h.s.profilesMu.Lock()
 	defer h.s.profilesMu.Unlock()
 	pl, err := h.s.loadProfiles()
@@ -1025,7 +1166,7 @@ func (h *telHub) wipeSession() error {
 	// The conversations belong to the account being signed out of. Leaving
 	// them would show one person's chats to whoever signs in next.
 	h.wipes.Add(1)
-	h.store().Forget()
+	cacheErr := h.clearCache()
 	h.adsMu.Lock()
 	h.ads = nil
 	h.adsMu.Unlock()
@@ -1033,9 +1174,9 @@ func (h *telHub) wipeSession() error {
 	h.rememberAuthorized(false)
 	err := os.Remove(h.sessionFile().Path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		err = nil
 	}
-	return err
+	return errors.Join(cacheErr, err)
 }
 
 // telMaxBody bounds a request to the Telegram endpoints; the largest real one
@@ -1103,6 +1244,13 @@ func (s *Server) configForServerKey(key string) (Config, string, bool) {
 	return Config{}, "", false
 }
 
+func (h *telHub) setAPICredentials(id int, hash string) error {
+	if h.accountID == "" {
+		return h.s.setTelAPICredentials(id, hash)
+	}
+	return h.editAccount(func(a *telAccount) { a.APIID, a.APIHash = id, strings.TrimSpace(hash) })
+}
+
 // setAPICredentials stores the user's own Telegram app credentials.
 func (s *Server) setTelAPICredentials(id int, hash string) error {
 	s.profilesMu.Lock()
@@ -1131,7 +1279,7 @@ func telAtoi64(s string) int64 {
 // ---------------------------------------------------------------- watcher ---
 // A backgrounded WebView is suspended, so the frontend's poll stops. This
 // polls in the backend and hands the count to the platform notifier, like the
-// messenger does. Off by default: every check spends queries.
+// messenger does. Each account can turn this off to save queries.
 
 const (
 	// telWatchInterval is the gap between background checks.
@@ -1147,15 +1295,19 @@ const (
 // telWatchEnabled reports whether background checking is on: the user's
 // choice when they have made one, otherwise the default (on).
 func (h *telHub) telWatchEnabled() bool {
-	pl, err := h.s.loadProfiles()
-	if err != nil {
-		return false
-	}
-	return pl.TelWatch == nil || *pl.TelWatch
+	watch, _ := h.querySettings()
+	return watch
 }
 
 // setTelWatch stores the user's choice. Writing it explicitly is what stops
 // the default from reasserting itself on the next load.
+func (h *telHub) setWatch(on bool) error {
+	if h.accountID == "" {
+		return h.s.setTelWatch(on)
+	}
+	return h.editAccount(func(a *telAccount) { a.Watch = &on })
+}
+
 func (s *Server) setTelWatch(on bool) error {
 	s.profilesMu.Lock()
 	defer s.profilesMu.Unlock()
@@ -1184,15 +1336,39 @@ func (h *telHub) startWatch(ctx context.Context) {
 
 // watchOnce counts unread messages and reports any growth to the platform.
 func (h *telHub) watchOnce(parent context.Context) {
-	if !h.telWatchEnabled() {
-		return
-	}
-	// Never brings the tunnel up on its own.
-	if _, err := h.current(); err != nil {
+	if parent.Err() != nil || !h.telWatchEnabled() || !h.wasAuthorized() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(parent, telWatchTimeout)
 	defer cancel()
+
+	h.mu.Lock()
+	connected, busy, gen := h.bridge != nil, h.connecting, h.connGen
+	h.mu.Unlock()
+	if busy {
+		return
+	}
+	if !connected {
+		cfg, nick, ok := h.s.configForServerKey(h.resumeServer())
+		if !ok {
+			return
+		}
+		// A locked or missing session must wait for the user to open it.
+		if data, err := h.sessionFile().LoadSession(ctx); err != nil || len(data) == 0 {
+			return
+		}
+		h.mu.Lock()
+		if h.connGen != gen || h.bridge != nil || h.connecting || ctx.Err() != nil {
+			h.mu.Unlock()
+			return
+		}
+		h.connecting, h.connectingKey = true, chatServerKey(cfg.Domain)
+		h.mu.Unlock()
+		err := h.connect(ctx, cfg, nick, gen)
+		if !h.connectDone(gen, err) || err != nil {
+			return
+		}
+	}
 
 	// The cheap question first: five integers, no messages. Most of the time
 	// the answer is "nothing moved" and the poll ends here, which is the whole
@@ -1230,7 +1406,7 @@ func (h *telHub) Sync(ctx context.Context) error {
 		return err
 	}
 	cur := h.store().Cursor()
-	if cur.Known() && st.Pts == cur.Pts && st.Qts == cur.Qts {
+	if cur.Known() && st.Pts == cur.Pts && st.Qts == cur.Qts && st.Seq == cur.Seq {
 		h.recordUnread(st.Unread)
 		return nil // nothing moved
 	}
@@ -1259,18 +1435,17 @@ func (h *telHub) Sync(ctx context.Context) error {
 	// Strictly once per channel: the list is the most expensive call there is
 	// and it runs on the one tunnel, so a channel that stayed unknown would
 	// re-trigger it every poll and starve everything the user is doing.
-	if fresh := h.unresyncedChannels(ch.Channels); len(fresh) > 0 {
-		h.markChannelsResynced(fresh)
-		h.resyncFromDialogs(ctx, st)
-		return nil
-	}
-	if len(ch.Gone) > 0 {
-		keys := make([]string, 0, len(ch.Gone))
-		for _, p := range ch.Gone {
-			keys = append(keys, telCacheKey(p))
+	for _, p := range ch.Channels {
+		if p.Protected {
+			c := h.store()
+			c.mu.Lock()
+			if c.checkAttachmentPeerLocked(p) {
+				c.saveLocked()
+			}
+			c.mu.Unlock()
 		}
-		h.store().ForgetPeer(keys)
 	}
+	fresh := h.unresyncedChannels(ch.Channels)
 	// Muting FIRST, before the arrivals are counted: ApplyNew asks whether a
 	// conversation is muted to decide whether its new messages may announce
 	// themselves, so a channel silenced elsewhere must already be silent here
@@ -1279,10 +1454,14 @@ func (h *telHub) Sync(ctx context.Context) error {
 	// Blocked or unblocked on another device: the page is told at once, so
 	// an open chat gains or loses its blocked bar without a reload.
 	if h.store().ApplyBlocks(ch.Blocks) {
-		h.s.broadcast("event: update\ndata: \"tel-blocks\"\n\n")
+		h.broadcastBlockUpdate()
 	}
 	n := h.store().ApplyNew(ch.New)
 	h.store().ApplyDeletes(ch.Deleted)
+	h.forgetRemovedDialogs(ch.Gone)
+	if len(ch.Deleted) > 0 {
+		h.broadcastTelRemoval(nil)
+	}
 	h.store().ApplyReads(ch.Reads)
 	// Reads made on another device, which is the only way an unread badge here
 	// can come down without the user opening the chat here too.
@@ -1298,6 +1477,10 @@ func (h *telHub) Sync(ctx context.Context) error {
 	h.recordUnread(unread)
 	if n > 0 {
 		h.s.notifyNewMessages(n)
+	}
+	if len(fresh) > 0 {
+		h.markChannelsResynced(fresh)
+		h.resyncFromDialogs(ctx, ch.State)
 	}
 	return nil
 }
@@ -1385,6 +1568,7 @@ func (h *telHub) markChannelsResynced(keys []string) {
 // resyncFromDialogs rebuilds the list the expensive way and plants a cursor so
 // the next poll can go back to asking for differences.
 func (h *telHub) resyncFromDialogs(ctx context.Context, st tgbridge.UpdateState) {
+	h.store().invalidateForResync()
 	var page *tgbridge.DialogPage
 	if err := h.withBridge(ctx, func(b *tgbridge.Bridge) error {
 		var e error
@@ -1393,12 +1577,17 @@ func (h *telHub) resyncFromDialogs(ctx context.Context, st tgbridge.UpdateState)
 	}); err != nil || page == nil {
 		return
 	}
+	h.applyDialogResync(page, st)
+}
+
+func (h *telHub) applyDialogResync(page *tgbridge.DialogPage, st tgbridge.UpdateState) {
 	// MERGED, not replaced. This page is twenty rows fetched to re-establish
 	// the cursor -- it is not the conversation list. Replacing with it threw
 	// away everything past the twentieth, including every page the user had
 	// paid DNS queries for with "load more chats", and did so on any resync:
 	// a cursor gap, or a single post from a channel the cache had not seen.
 	h.store().MergeDialogs(page.Dialogs)
+	h.reconcileCompleteDialogs(page)
 	// A first page (twenty rows): every pin is on it.
 	h.store().SettlePins(page.Dialogs)
 	h.store().SetDialogTotal(page.TotalKnown)
@@ -1408,11 +1597,9 @@ func (h *telHub) resyncFromDialogs(ctx context.Context, st tgbridge.UpdateState)
 	// Only now: a cursor stored before the list would claim the conversations
 	// are current when they had not been fetched.
 	h.store().SetCursor(st)
-	total := 0
-	for _, d := range page.Dialogs {
-		total += d.Unread
-	}
-	h.noteUnread(total)
+	// The watcher compares account-wide counts. This short page omits
+	// unread conversations further down the list.
+	h.noteUnread(st.Unread)
 }
 
 // noteUnread records the account's unread total and announces a genuine rise.

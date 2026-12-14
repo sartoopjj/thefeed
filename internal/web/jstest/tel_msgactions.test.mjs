@@ -28,12 +28,12 @@ const channel = { kind: 'channel', id: 40, accessHash: '4', readOnly: true };
 function harness(peer, msgs, answer) {
   const state = { peer, reply: null, draft: '', threads: { [peer.kind + ':' + peer.id]: { msgs } } };
   const seen = { sheet: '', calls: [], box: { value: '', style: {}, focus() {} } };
-  const api = new Function('telState', 'telThread', 'telPeerKey', 'telSheet', 'telSheetItem', 'telT', 'telCloseSheet',
+  const api = new Function('telAttachments', 'telState', 'telThread', 'telPeerKey', 'telSheet', 'telSheetItem', 'telT', 'telCloseSheet',
     'telRender', 'telWhenIdle', 'telOp', 'telCall', 'telTouchPreview', 'telGrowInput', 'document', 'seen',
     fn('telFindMsg') + fn('telProtected') + fn('telMsgMenu') + fn('telChannelBased') + fn('telCanDelete') + fn('telAskDelete') +
     fn('telDeleteMsg') + fn('telStartEdit') + fn('telSendEdit') +
     '; return { menu: telMsgMenu, ask: telAskDelete, del: telDeleteMsg, edit: telStartEdit, send: telSendEdit };',
-  )(state, (k) => state.threads[k], (p) => p ? p.kind + ':' + p.id : '', (h) => { seen.sheet = h; },
+  )(new Map(), state, (k) => state.threads[k], (p) => p ? p.kind + ':' + p.id : '', (h) => { seen.sheet = h; },
     (i, label, on) => '<' + i + ' ' + on + '>' + label + '</>', (k) => '[' + k + ']', () => {}, () => {},
     async () => {}, async (l, f) => f(), async (url, body) => { seen.calls.push([url, body]); if (seen.onCall) seen.onCall(); return answer; },
     () => {}, () => {}, { getElementById: () => seen.box }, seen);

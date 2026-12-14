@@ -82,12 +82,18 @@ func (c *telCache) peerLocked(key string) (tgbridge.Peer, bool) {
 // ApplyDeletes removes deleted messages from the threads they belong to and
 // remembers their ids. Returns how many cached messages went.
 func (c *telCache) ApplyDeletes(dels []tgbridge.Deletion) int {
+	return c.applyDeletes(dels, "")
+}
+
+func (c *telCache) applyDeletes(dels []tgbridge.Deletion, threadKey string) int {
 	if c == nil || len(dels) == 0 {
 		return 0
 	}
 	c.mu.Lock()
 	removed := 0
 	for _, d := range dels {
+		gone := intSet(d.IDs)
+		c.invalidateAttachmentsLocked(func(e *telAttachmentEntry) bool { return e.ChannelID == d.ChannelID && gone[e.MsgID] })
 		if d.ChannelID == 0 {
 			c.data.BoxDeleted = addTombstones(c.data.BoxDeleted, d.IDs)
 		}
@@ -95,10 +101,9 @@ func (c *telCache) ApplyDeletes(dels []tgbridge.Deletion) int {
 			if d.ChannelID == 0 && !c.boxThreadLocked(key) {
 				continue
 			}
-			if d.ChannelID != 0 && !c.channelThreadLocked(key, d.ChannelID) {
+			if d.ChannelID != 0 && key != threadKey && !c.channelThreadLocked(key, d.ChannelID) {
 				continue
 			}
-			gone := intSet(d.IDs)
 			kept := make([]tgbridge.Message, 0, len(t.Msgs))
 			for _, m := range t.Msgs {
 				if gone[m.ID] {
@@ -113,6 +118,16 @@ func (c *telCache) ApplyDeletes(dels []tgbridge.Deletion) int {
 			}
 			c.data.Threads[key] = t
 			c.rePreviewLocked(key, gone, kept)
+		}
+		for _, row := range c.data.Dialogs {
+			key := telCacheKey(row.Peer)
+			if _, held := c.data.Threads[key]; held {
+				continue
+			}
+			if (d.ChannelID == 0 && c.boxThreadLocked(key)) ||
+				(d.ChannelID != 0 && c.channelThreadLocked(key, d.ChannelID)) {
+				c.rePreviewLocked(key, gone, nil)
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -129,6 +144,7 @@ func (c *telCache) rePreviewLocked(key string, gone map[int]bool, kept []tgbridg
 			continue
 		}
 		row.Preview = ""
+		row.TopMsg, row.When = 0, 0
 		for j := len(kept) - 1; j >= 0; j-- {
 			if !kept[j].Service {
 				row.TopMsg, row.When = kept[j].ID, kept[j].Date

@@ -51,6 +51,11 @@ func TestDeadAndLostReplyClassification(t *testing.T) {
 	if !isDeadConnection(errString("telegram: engine was closed")) {
 		t.Error("engine was closed IS terminal")
 	}
+	for _, expired := range []error{client.ErrTunnelLost, client.ErrMTProtoSessionLost} {
+		if !isDeadConnection(expired) {
+			t.Errorf("retry would reuse a lost tunnel: %v", expired)
+		}
+	}
 	if !isLostReply(errString(forcibly)) {
 		t.Error("a forcibly closed engine must count as a lost reply: Telegram may have acted")
 	}
@@ -345,5 +350,25 @@ func TestPhaseStillReadsQuietLines(t *testing.T) {
 	}
 	if telLogWorthShowing(`info conn.mtproto Auth key generated`) {
 		t.Error("that line should not be published, only read")
+	}
+}
+func TestTelTunnelCountersStayQuietUntilBothFileTransfersFinish(t *testing.T) {
+	var h telHub
+	progress := client.TunnelProgress{SentCells: 818, TotalCells: 1492, DownLeft: 2048}
+	h.beginOp()
+	defer h.endOp()
+	h.beginTransfer()
+	h.beginTransfer()
+	h.recordStep(progress.SentCells, progress.TotalCells)
+	h.recordProgress(progress)
+	h.endTransfer()
+	h.recordProgress(progress)
+	if h.totalCells.Load() != 0 || h.downLeft.Load() != 0 || h.fileTransfers.Load() != 1 {
+		t.Fatal("an overlapping file transfer leaked into the tunnel meter")
+	}
+	h.endTransfer()
+	h.recordProgress(progress)
+	if h.totalCells.Load() != 1492 || h.downLeft.Load() != 2048 || h.fileTransfers.Load() != 0 {
+		t.Fatal("the tunnel meter did not resume")
 	}
 }

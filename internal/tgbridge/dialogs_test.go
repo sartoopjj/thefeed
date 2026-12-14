@@ -288,6 +288,18 @@ func TestPageLimitsAreClamped(t *testing.T) {
 	}
 }
 
+func TestRoundVideoDocumentFlag(t *testing.T) {
+	m := &tg.MessageMediaDocument{Round: true}
+	m.SetDocument(&tg.Document{Size: 4096, Attributes: []tg.DocumentAttributeClass{
+		&tg.DocumentAttributeFilename{FileName: "note.mp4"},
+		&tg.DocumentAttributeVideo{},
+	}})
+	kind, name, size := mediaOf(m)
+	if kind != MediaVideoNote || name != "note.mp4" || size != 4096 {
+		t.Fatalf("round document: got (%q, %q, %d)", kind, name, size)
+	}
+}
+
 // Nothing is downloaded, so the KIND of an attachment is all the user gets:
 // "a sticker went past" beats an unexplained gap in the conversation.
 func TestMediaKinds(t *testing.T) {
@@ -304,6 +316,8 @@ func TestMediaKinds(t *testing.T) {
 	}{
 		{"photo", &tg.MessageMediaPhoto{}, MediaPhoto, ""},
 		{"sticker", doc(&tg.DocumentAttributeSticker{Alt: "😀"}), MediaSticker, "😀"},
+		{"custom emoji document", doc(&tg.DocumentAttributeCustomEmoji{Alt: "😀"}), MediaSticker, "😀"},
+		{"native GIF", &tg.MessageMediaDocument{Document: &tg.Document{MimeType: "image/gif", Size: 4096}, Flags: 1}, MediaGIF, ""},
 		{"voice", doc(&tg.DocumentAttributeAudio{Voice: true}), MediaVoice, ""},
 		{"music", doc(&tg.DocumentAttributeAudio{Title: "Song"}), MediaAudio, "Song"},
 		{"video", doc(&tg.DocumentAttributeVideo{}), MediaVideo, ""},

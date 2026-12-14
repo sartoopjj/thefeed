@@ -38,6 +38,7 @@ type TunnelProgress struct {
 
 // TunnelOptions configures a tunnel. Zero values pick the defaults.
 type TunnelOptions struct {
+	autoSize *MTProtoSession
 	// Chunk is the stream bytes per upstream cell, from the OPEN reply.
 	Chunk int
 	// IdlePoll is the wait between POLL cells when there is nothing to send.
@@ -77,19 +78,24 @@ type TunnelConn struct {
 	flushAt []uint16
 	// upstreamEOF: the relay reported the far end closed. Read drains what is
 	// buffered and then returns io.EOF (guarded by mu).
-	upstreamEOF bool
-	ex          TunnelExchange
-	opts        TunnelOptions
-	dc          int
-	chunk       int
+	upstreamEOF   bool
+	ex            TunnelExchange
+	opts          TunnelOptions
+	dc            int
+	chunk         int
+	maxChunk      int
+	repair        []uint16
+	lastCellOK    time.Time
+	nextSizeCheck time.Time
 
 	mu   sync.Mutex
 	cond *sync.Cond
 
-	out    []byte // pending upstream, out[0] sits at stream offset outOff
-	outOff uint16
-	in     []byte // downstream received but not yet Read
-	inOff  uint16 // stream offset of the next byte we expect
+	out      []byte // pending upstream, out[0] sits at stream offset outOff
+	outOff   uint16
+	writeAck *tunnelWriteAck
+	in       []byte // downstream received but not yet Read
+	inOff    uint16 // stream offset of the next byte we expect
 
 	err      error // sticky: first failure or close
 	closed   bool
@@ -106,19 +112,18 @@ type TunnelConn struct {
 	writeDeadline time.Time
 	deadlineTimer *time.Timer
 
-	// batchFails counts consecutive failed batches, so a lossy link is
-	// retried but a dead one is still given up on.
-	batchFails int
 	// frames tracks where each message ends, so the relay is told to flush a
 	// complete one and never a fragment. lastWrite backs the stall guard.
 	frames    frameScanner
 	lastWrite time.Time
 	// msgStart / msgEnd bracket the message being uploaded, so progress is
 	// measured against a total known before the first cell is sent.
-	msgStart uint16
-	msgEnd   uint16
-	msgLive  bool
-	downLeft int
+	msgStart   uint16
+	msgEnd     uint16
+	msgLive    bool
+	downLeft   int
+	readWindow bool
+	ahead      map[uint16]protocol.MTPReply
 }
 
 // DialTunnel opens a tunnel to a Telegram DC through the server and returns it
@@ -128,7 +133,7 @@ func DialTunnel(ctx context.Context, ex TunnelExchange, dc int, opts TunnelOptio
 	if dc <= 0 || dc > 255 {
 		return nil, fmt.Errorf("mtproto tunnel: bad dc %d", dc)
 	}
-	reply, err := ex(ctx, protocol.BuildMTPOpen(uint8(dc)))
+	reply, err := ex(ctx, append(protocol.BuildMTPOpen(uint8(dc)), protocol.MTPReadWindowFlag))
 	if err != nil {
 		return nil, fmt.Errorf("mtproto tunnel: open: %w", err)
 	}
@@ -146,9 +151,13 @@ func DialTunnel(ctx context.Context, ex TunnelExchange, dc int, opts TunnelOptio
 			chunk, protocol.MTPMinChunk)
 	}
 
-	c := &TunnelConn{ex: ex, opts: opts, dc: dc, chunk: int(chunk)}
+	c := &TunnelConn{ex: ex, opts: opts, dc: dc, chunk: int(chunk), readWindow: len(reply) >= 3 && reply[2]&protocol.MTPReadWindowFlag != 0, lastCellOK: time.Now()}
 	if opts.Chunk > 0 && opts.Chunk < c.chunk {
 		c.chunk = opts.Chunk
+	}
+	c.maxChunk = c.chunk
+	if opts.autoSize != nil {
+		c.chunk = min(c.chunk, opts.autoSize.Chunk())
 	}
 	if c.opts.IdlePoll <= 0 {
 		c.opts.IdlePoll = 500 * time.Millisecond
@@ -187,7 +196,7 @@ func (c *TunnelConn) kick() {
 	}
 }
 
-// pump owns the wire: one cell at a time, forever, until closed.
+// The pump serializes stream state while independent workers race resolvers.
 func (c *TunnelConn) pump() {
 	defer close(c.pumpDone)
 	idle := c.opts.IdlePoll
@@ -197,66 +206,25 @@ func (c *TunnelConn) pump() {
 			c.mu.Unlock()
 			return
 		}
-		// Nothing left to say to a far end that has closed: stop polling once
-		// the buffered downstream has been handed to the reader.
-		if c.upstreamEOF && len(c.in) == 0 {
-			c.mu.Unlock()
-			// Wake anyone parked in writeSegment before going. They are
-			// waiting for an ack that advances outOff, and this goroutine is
-			// the only thing that can produce one -- so leaving quietly left a
-			// writer blocked until its deadline, or for ever when none was
-			// set. The far end is gone, so the pending bytes never will be
-			// acknowledged: io.EOF, the same end-of-stream the drain path
-			// reports.
-			c.fail(io.EOF)
-			return
+		// Freeze the current write extent. A concurrent Write may extend a
+		// short final cell, but must never change offsets already on the wire.
+		upBytes := len(c.out)
+		for len(c.repair) > 0 && protocol.MTPSeqDelta(c.outOff, c.repair[0]) <= 0 {
+			c.repair = c.repair[1:]
 		}
-		// Cells are taken WITHOUT consuming them: they stay pending until the
-		// server acks, so a lost one is simply re-sent at the same offset.
-		batch := c.nextBatchLocked()
+		if len(c.repair) > 0 {
+			upBytes = min(upBytes, c.chunk, protocol.MTPSeqDelta(c.outOff, c.repair[0]))
+		} else if c.opts.autoSize != nil {
+			c.chunk = min(c.maxChunk, c.opts.autoSize.Chunk())
+		}
 		c.mu.Unlock()
-
 		sent := time.Now()
-		moved, closed, err := c.exchangeBatch(batch)
-		rtt := time.Since(sent)
-		// The far end closing is decided FIRST, because it is a fact about the
-		// stream rather than about this batch. A window holds many cells, so
-		// one of them can report the close while another fails on the link;
-		// the error branch below then retried and the close was dropped on the
-		// floor. The pump went round again, found upstreamEOF already set with
-		// nothing buffered, and returned without failing the connection -- so a
-		// writer parked waiting for an ack that could no longer come was left
-		// with nothing to wake it.
-		if closed {
-			// Deliver whatever came back with those cells, then report a clean
-			// end of stream — io.EOF, so gotd sees a normal close.
-			c.resetRetries()
-			c.fail(io.EOF)
-			return
-		}
+		moved, err := c.exchangeWindow(upBytes)
 		if err != nil {
-			// A failed cell is not a dead tunnel: each carries its own stream
-			// offset, so re-sending is idempotent and the relay re-acks. On a
-			// lossy link cells WILL fail, and tearing down for one of them
-			// restarts the key exchange from nothing.
-			//
-			// So the retry budget counts batches that achieved NOTHING, not
-			// batches containing a failure: a window of sixteen cells rarely
-			// comes back clean at a few percent loss, yet it is moving the
-			// stream. Progress clears the budget; the failed cells are still
-			// pending and go out next round with no back-off.
-			if moved && !c.fatalExchangeErr(err) {
-				c.resetRetries()
-				continue
-			}
-			if !c.fatalExchangeErr(err) && c.retryBatch() {
-				continue
-			}
 			c.fail(err)
 			return
 		}
-		c.resetRetries()
-
+		rtt := time.Since(sent)
 		// A poll carries nothing and still costs a query. On a rate-limited
 		// link that query is taken from the ones the stream needs, so the
 		// floor tracks what a round trip actually costs: polling faster than
@@ -292,10 +260,8 @@ func (c *TunnelConn) pump() {
 	}
 }
 
-// mtpBatchRetries is how many consecutive failed batches are tolerated before
-// the tunnel is declared dead. Spread over a per-cell retry of its own, this
-// is far past any plausible run of bad luck on a lossy link.
-const mtpBatchRetries = 12
+// Same attempt budget as a feed block, independently per stream cell.
+const mtpStreamAttempts = 20
 
 // errMTPRefused is the server declining, which no amount of retrying fixes.
 var errMTPRefused = errors.New("mtproto tunnel: server refused")
@@ -307,39 +273,8 @@ func (c *TunnelConn) fatalExchangeErr(err error) bool {
 		errors.Is(err, errMTPRefused) || errors.Is(err, errMTPIncompleteMessage) ||
 		// A lost session never comes back: the relay has forgotten the keys,
 		// and the client marks it dead so every later cell fails at once.
-		// Retrying one is twelve rounds of waiting for an answer that cannot
-		// arrive, delaying the re-dial that actually fixes it.
 		errors.Is(err, ErrMTProtoSessionLost) ||
 		errors.Is(err, context.Canceled)
-}
-
-// retryBatch counts a failed batch and reports whether to try again, backing
-// off a little so a link that is briefly gone is not hammered.
-func (c *TunnelConn) retryBatch() bool {
-	c.mu.Lock()
-	c.batchFails++
-	n := c.batchFails
-	closed := c.closed || c.err != nil
-	c.mu.Unlock()
-	if closed || n > mtpBatchRetries {
-		return false
-	}
-	wait := time.Duration(n) * 500 * time.Millisecond
-	if wait > 5*time.Second {
-		wait = 5 * time.Second
-	}
-	select {
-	case <-time.After(wait):
-	case <-c.live.Done():
-		return false
-	}
-	return true
-}
-
-func (c *TunnelConn) resetRetries() {
-	c.mu.Lock()
-	c.batchFails = 0
-	c.mu.Unlock()
 }
 
 // cell is one query waiting to go out.
@@ -348,108 +283,238 @@ type cell struct {
 	chunk int
 }
 
-// nextBatchLocked builds the cells to send together: as much pending upstream
-// as the window allows, or a single poll when there is nothing to send.
-//
-// The window is what makes a slow link usable. One cell at a time moves one
-// chunk per round trip, so a five-second round trip moves sixteen bytes every
-// five seconds however fast the link is allowed to go; with the window the
-// rate limit sets the pace instead of the latency. Caller holds c.mu.
-func (c *TunnelConn) nextBatchLocked() []cell {
-	window := c.opts.Window
-	if window < 1 {
-		window = 1
-	}
-	if len(c.out) == 0 {
-		return []cell{{plain: protocol.BuildMTPPoll(c.inOff)}}
-	}
-	var batch []cell
-	for off := 0; off < len(c.out) && len(batch) < window; off += c.chunk {
-		n := min(c.chunk, len(c.out)-off)
-		upSeq := c.outOff + uint16(off)
-		end := upSeq + uint16(n)
-		// A message ends inside this cell when a boundary falls in it. The
-		// relay flushes once the stream is contiguous through that point, so
-		// the cells may still arrive in any order.
-		ends := false
-		for _, at := range c.flushAt {
-			if protocol.MTPSeqDelta(upSeq, at) > 0 && protocol.MTPSeqDelta(at, end) >= 0 {
-				ends = true
-				break
+// exchangeCell retries only its own offset. Backoff begins after the
+// transport finishes. Cancellation interrupts both rate waits and backoff.
+func (c *TunnelConn) exchangeCell(ctx context.Context, cl cell) (*protocol.MTPReply, error) {
+	fresh := func(ctx context.Context) ([]byte, error) { return c.ex(ctx, cl.plain) }
+	send := fresh
+	misses := 0
+	for attempt := 1; ; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		reply, err := send(ctx)
+		if err == nil {
+			var r *protocol.MTPReply
+			r, err = protocol.ParseMTPReply(reply)
+			if err == nil {
+				if c.opts.autoSize != nil && r.Status == protocol.MTPStatusOK {
+					c.mu.Lock()
+					c.lastCellOK = time.Now()
+					c.mu.Unlock()
+				}
+				return r, nil
 			}
 		}
-		chunk := append([]byte(nil), c.out[off:off+n]...)
-		plain := protocol.BuildMTPData(upSeq, c.inOff, chunk)
-		if ends {
-			plain = protocol.BuildMTPDataEnd(upSeq, c.inOff, chunk)
+		if c.fatalExchangeErr(err) || attempt >= mtpStreamAttempts {
+			return nil, fmt.Errorf("mtproto tunnel: %w", err)
 		}
-		batch = append(batch, cell{plain: plain, chunk: n})
+		// Only retry the same encrypted query on transport failure. A stale
+		// or corrupt cached answer needs a fresh query name and counter.
+		send = fresh
+		var transport *cellTransportError
+		if errors.As(err, &transport) {
+			send = transport.retry
+			misses++
+			if misses >= 3 {
+				if size := c.confirmSmallerQuery(ctx); size > 0 {
+					return nil, &mtpSizeChange{size: size}
+				}
+			}
+		} else {
+			misses = 0
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+		}
 	}
-	return batch
 }
 
-// exchangeBatch sends the cells together and folds in every answer. Replies
-// land in any order; acks are cumulative, so applying them as they arrive
-// reaches the same place.
-func (c *TunnelConn) exchangeBatch(batch []cell) (moved, closed bool, err error) {
+// uploadCellLocked marks the cell containing the end of a message. The
+// relay flushes once the whole prefix is present, even on reordered links.
+func (c *TunnelConn) uploadCellLocked(off, n int) cell {
+	seq := c.outOff + uint16(off)
+	end := seq + uint16(n)
+	plain := protocol.BuildMTPData(seq, c.inOff, c.out[off:off+n])
+	for _, at := range c.flushAt {
+		if protocol.MTPSeqDelta(seq, at) > 0 && protocol.MTPSeqDelta(at, end) >= 0 {
+			plain[0] = protocol.MTPOpDataEnd
+			break
+		}
+	}
+	return cell{plain: plain, chunk: n}
+}
+
+func (c *TunnelConn) readSpanLocked() int {
+	if !c.readWindow || c.opts.Window <= 1 || c.downLeft <= protocol.MTPDownSlice {
+		return 1
+	}
+	return min(protocol.MTPMaxReadWindow, (c.downLeft+protocol.MTPDownSlice-1)/protocol.MTPDownSlice)
+}
+
+// exchangeWindow refills each free slot immediately. Network concurrency
+// and allowable offset distance are separate: a slow prefix can hold back
+// the cumulative ACK without preventing useful work further ahead.
+func (c *TunnelConn) exchangeWindow(upBytes int) (bool, error) {
 	type result struct {
-		r     *protocol.MTPReply
+		seq   uint16
 		chunk int
+		reply *protocol.MTPReply
 		err   error
 	}
-	results := make(chan result, len(batch))
-	for _, cl := range batch {
-		go func(cl cell) {
-			reply, e := c.ex(c.live, cl.plain)
-			if e != nil {
-				results <- result{chunk: cl.chunk, err: fmt.Errorf("mtproto tunnel: %w", e)}
-				return
-			}
-			r, pe := protocol.ParseMTPReply(reply)
-			if pe != nil {
-				results <- result{chunk: cl.chunk, err: fmt.Errorf("mtproto tunnel: reply: %w", pe)}
-				return
-			}
-			results <- result{r: r, chunk: cl.chunk}
-		}(cl)
+	window := max(1, c.opts.Window)
+	if upBytes == 0 {
+		window = min(window, protocol.MTPMaxReadWindow)
+	} else {
+		window = min(window, (upBytes+c.chunk-1)/c.chunk)
 	}
-	// Every cell is waited for, so the window never runs ahead of itself and
-	// the next batch is built from a settled view of the stream.
-	for range batch {
-		res := <-results
+	results := make(chan result, window)
+	pending := make(map[uint16]context.CancelFunc)
+	var wg sync.WaitGroup
+	var resize bool
+	var sentEnd uint16
+	defer func() {
+		for _, stop := range pending {
+			stop()
+		}
+		wg.Wait()
+		if resize {
+			c.resizeWindow(sentEnd, upBytes > 0)
+		}
+	}()
+	start := func(seq uint16, cl cell) {
+		ctx, stop := context.WithCancel(c.live)
+		pending[seq] = stop
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, err := c.exchangeCell(ctx, cl)
+			results <- result{seq, cl.chunk, r, err}
+		}()
+	}
+	c.mu.Lock()
+	sentEnd = c.outOff
+	upEnd := c.outOff + uint16(upBytes)
+	c.mu.Unlock()
+	// A reply to a later DATA offset can precede the ACK for its prefix.
+	// Keep it parked until the cumulative ACK passes it or exposes a gap.
+	held := make(map[uint16]bool)
+	moved, drain := false, false
+	for {
+		c.mu.Lock()
+		if c.err != nil || c.closed {
+			c.mu.Unlock()
+			return moved, ErrTunnelClosed
+		}
+		if upBytes > 0 {
+			remaining := protocol.MTPSeqDelta(c.outOff, upEnd)
+			for off := 0; off < remaining && len(pending) < window; off += c.chunk {
+				seq := c.outOff + uint16(off)
+				if pending[seq] != nil || (off != 0 && held[seq]) {
+					continue
+				}
+				n := min(c.chunk, remaining-off)
+				if end := seq + uint16(n); protocol.MTPSeqDelta(sentEnd, end) > 0 {
+					sentEnd = end
+				}
+				start(seq, c.uploadCellLocked(off, n))
+			}
+		} else if !drain && len(c.out) == 0 {
+			span := c.readSpanLocked()
+			if span == 1 && len(pending) == 0 {
+				start(c.inOff, cell{plain: protocol.BuildMTPPoll(c.inOff)})
+				drain = true
+			} else if span > 1 {
+				for i := 0; i < span && len(pending) < window; i++ {
+					seq := c.inOff + uint16(i*protocol.MTPDownSlice)
+					if _, have := c.ahead[seq]; have || pending[seq] != nil {
+						continue
+					}
+					start(seq, cell{plain: protocol.BuildMTPRead(c.inOff, seq)})
+				}
+			}
+		}
+		c.mu.Unlock()
+		if len(pending) == 0 {
+			return moved, nil
+		}
+		var res result
+		var wake <-chan struct{}
+		if upBytes == 0 {
+			wake = c.wakePump
+		}
+		select {
+		case <-wake:
+			// No downlink data is acknowledged until applied. A new write
+			// can safely preempt a lost poll and pick up the same prefix.
+			c.mu.Lock()
+			writing := len(c.out) > 0
+			c.mu.Unlock()
+			if writing {
+				return true, nil
+			}
+			continue
+		case <-c.live.Done():
+			return moved, c.live.Err()
+		case res = <-results:
+		}
+		pending[res.seq]()
+		delete(pending, res.seq)
 		if res.err != nil {
-			if err == nil {
-				err = res.err
+			var change *mtpSizeChange
+			if errors.As(res.err, &change) && c.opts.autoSize != nil {
+				c.mu.Lock()
+				alreadyAcked := upBytes > 0 && protocol.MTPSeqDelta(res.seq, c.outOff) > 0
+				c.mu.Unlock()
+				if alreadyAcked {
+					continue
+				}
+				if c.opts.autoSize.shrinkTo(change.size) || c.opts.autoSize.Chunk() < c.chunk {
+					resize = true
+					return true, nil
+				}
+				continue
 			}
-			continue
+			if errors.Is(res.err, context.Canceled) && c.live.Err() == nil {
+				continue
+			}
+			return moved, res.err
 		}
-		switch res.r.Status {
-		case protocol.MTPStatusOK:
-		case protocol.MTPStatusUpstreamClosed:
-			closed = true
+		r := res.reply
+		switch r.Status {
+		case protocol.MTPStatusOK, protocol.MTPStatusUpstreamClosed:
 		case protocol.MTPStatusNoTunnel:
-			if err == nil {
-				err = ErrTunnelLost
-			}
-			continue
+			return moved, ErrTunnelLost
 		default:
-			// Including a status this client does not know: a newer server
-			// must be able to stop an old client, not leave it polling a
-			// tunnel that will never answer.
-			if err == nil {
-				err = fmt.Errorf("%w (status %d)", errMTPRefused, res.r.Status)
-			}
-			continue
+			return moved, fmt.Errorf("%w (status %d)", errMTPRefused, r.Status)
 		}
-		if c.apply(res.r, res.chunk) {
+		if c.apply(r, res.chunk) {
 			moved = true
 		}
 		if c.opts.OnQuery != nil {
-			c.opts.OnQuery(res.chunk, len(res.r.Down))
+			c.opts.OnQuery(res.chunk, len(r.Down))
 		}
-		c.reportProgress(res.r)
+		c.reportProgress()
+		if r.Status == protocol.MTPStatusUpstreamClosed {
+			return moved, io.EOF
+		}
+		if upBytes > 0 {
+			held[res.seq] = true
+			c.mu.Lock()
+			ack := c.outOff
+			c.mu.Unlock()
+			for seq, stop := range pending {
+				if protocol.MTPSeqDelta(seq, ack) > 0 {
+					stop()
+				}
+			}
+		} else if len(r.Down) == 0 {
+			// A throttled or stale read cannot be spun on in a tight loop.
+			drain = true
+		}
 	}
-	return moved, closed, err
 }
 
 // failIfStalled ends a connection whose caller stopped mid-message.
@@ -472,13 +537,13 @@ func (c *TunnelConn) failIfStalled() bool {
 }
 
 // reportProgress publishes how far the current message has got.
-func (c *TunnelConn) reportProgress(r *protocol.MTPReply) {
+func (c *TunnelConn) reportProgress() {
 	if c.opts.OnProgress == nil {
 		return
 	}
 	c.mu.Lock()
 	var p TunnelProgress
-	p.DownLeft = int(r.DownLeft)
+	p.DownLeft = c.downLeft
 	if c.msgLive {
 		total := protocol.MTPSeqDelta(c.msgStart, c.msgEnd)
 		done := protocol.MTPSeqDelta(c.msgStart, c.outOff)
@@ -519,15 +584,37 @@ func (c *TunnelConn) apply(r *protocol.MTPReply, sent int) bool {
 		moved = true
 	}
 
-	// Downstream: accept the slice that starts where we are. A retransmit that
-	// starts earlier is trimmed; a gap is dropped and re-requested, since the
-	// next cell still carries the old inOff.
-	if len(r.Down) > 0 {
-		if skip := protocol.MTPSeqDelta(r.DownSeq, c.inOff); skip >= 0 && skip < len(r.Down) {
-			c.in = append(c.in, r.Down[skip:]...)
-			c.inOff += uint16(len(r.Down) - skip)
-			moved = true
+	// Keep only bounded, slice-aligned lookahead. Never acknowledge a gap.
+	// A short prefix changes the alignment, so discard speculative offsets.
+	const size = protocol.MTPDownSlice
+	skip := protocol.MTPSeqDelta(r.DownSeq, c.inOff)
+	if c.readWindow && skip < 0 && -skip%size == 0 && -skip < protocol.MTPMaxReadWindow*size && len(r.Down) > 0 && len(r.Down) <= size {
+		if c.ahead == nil {
+			c.ahead = make(map[uint16]protocol.MTPReply)
 		}
+		c.ahead[r.DownSeq] = *r
+	}
+	if skip >= 0 && skip < len(r.Down) {
+		for next := *r; ; {
+			data := next.Down[skip:]
+			c.in = append(c.in, data...)
+			c.inOff += uint16(len(data))
+			c.downLeft = int(next.DownLeft)
+			moved = true
+			if len(data) != size {
+				clear(c.ahead)
+				break
+			}
+			cached, ok := c.ahead[c.inOff]
+			if !ok {
+				break
+			}
+			delete(c.ahead, c.inOff)
+			next, skip = cached, 0
+		}
+	}
+	if len(r.Down) == 0 && r.DownSeq == c.inOff {
+		c.downLeft = 0
 	}
 	// The far end hung up. Everything buffered above has been taken, so Read
 	// drains and then reports EOF rather than polling a dead tunnel.
@@ -695,6 +782,24 @@ func (c *TunnelConn) Write(b []byte) (int, error) {
 	return written, nil
 }
 
+type tunnelWriteAck struct {
+	start  uint16
+	last   int
+	update func(int)
+}
+
+// TrackWriteAcknowledgements follows one serialized transport send.
+func (c *TunnelConn) TrackWriteAcknowledgements(update func(int)) func() {
+	c.mu.Lock()
+	c.writeAck = &tunnelWriteAck{start: c.outOff + uint16(len(c.out)), update: update}
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.writeAck = nil
+		c.mu.Unlock()
+	}
+}
+
 // writeSegment queues one segment. It waits for the acknowledgement unless the
 // segment leaves a message incomplete, which returns at once so the rest can
 // be queued behind it and the whole message travels as one.
@@ -743,6 +848,14 @@ func (c *TunnelConn) writeSegment(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for {
+		if ack := c.writeAck; ack != nil {
+			if done := protocol.MTPSeqDelta(ack.start, c.outOff); done > ack.last {
+				ack.last = done
+				c.mu.Unlock()
+				ack.update(done)
+				c.mu.Lock()
+			}
+		}
 		if protocol.MTPSeqDelta(c.outOff, target) <= 0 {
 			return len(b), nil
 		}

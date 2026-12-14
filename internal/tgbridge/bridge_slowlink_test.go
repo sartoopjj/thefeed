@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/telegram/auth"
+	api "github.com/gotd/td/tg"
 	"github.com/gotd/td/tgtest/cluster"
 	"github.com/gotd/td/transport"
 
@@ -47,7 +49,7 @@ func (m *queryMeter) record(plain []byte, reply []byte) {
 		if len(plain) > protocol.MTPDataHeader {
 			m.up += len(plain) - protocol.MTPDataHeader
 		}
-	case plain[0] == protocol.MTPOpPoll:
+	case plain[0] == protocol.MTPOpPoll || plain[0] == protocol.MTPOpRead:
 		m.poll++
 	default:
 		m.other++
@@ -147,6 +149,9 @@ func newSlowLinkRig(t *testing.T, ctx context.Context, gap time.Duration, cellBu
 
 	tg := cluster.NewCluster(cluster.Options{Protocol: transport.Abridged})
 	tg.DC(dcID, "dc2")
+	tg.Common().Result(api.AuthSendCodeRequestTypeID, &api.AuthSentCode{
+		Type: &api.AuthSentCodeTypeApp{Length: 5}, PhoneCodeHash: "fixture",
+	})
 	go func() { _ = tg.Up(ctx) }()
 	select {
 	case <-tg.Ready():
@@ -371,8 +376,17 @@ func TestSlowLinkHandshakeQueryCost(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- tgc.Run(ctx, func(ctx context.Context) error {
-			_, err := tgc.API().HelpGetConfig(ctx)
-			return err
+			if _, err := tgc.API().HelpGetConfig(ctx); err != nil {
+				return err
+			}
+			sent, err := tgc.Auth().SendCode(ctx, "+10000000000", auth.SendCodeOptions{})
+			if err != nil {
+				return err
+			}
+			if code, err := codeSentOf(sent); err != nil || code.Hash != "fixture" {
+				return errors.New("unexpected code response")
+			}
+			return nil
 		})
 	}()
 	select {

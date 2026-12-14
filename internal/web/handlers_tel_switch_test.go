@@ -91,13 +91,13 @@ func TestTelSupersededAttemptLeavesFlags(t *testing.T) {
 	h.mu.Lock()
 	h.connecting, h.connectingKey, h.connGen = true, "b", 5
 	h.mu.Unlock()
-	if h.connectDone(4) {
+	if h.connectDone(4, nil) {
 		t.Fatal("an old attempt finished the new one")
 	}
 	if !h.connecting || h.connectingKey != "b" {
 		t.Fatal("an old attempt cleared the new one's flags")
 	}
-	if !h.connectDone(5) || h.connecting || h.connectingKey != "" {
+	if !h.connectDone(5, nil) || h.connecting || h.connectingKey != "" {
 		t.Fatal("the current attempt did not finish")
 	}
 }

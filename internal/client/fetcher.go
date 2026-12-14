@@ -63,8 +63,9 @@ func (s *resolverStat) score() float64 {
 
 // Fetcher fetches feed blocks over DNS.
 type Fetcher struct {
-	domain      string   // main domain (canonical); used for upstream send/admin
-	domains     []string // main + extra sub-domains; feed reads spread across these
+	tunnelPath  atomic.Uint64 // resolver/network generation for attached Telegram sessions
+	domain      string        // main domain (canonical); used for upstream send/admin
+	domains     []string      // main + extra sub-domains; feed reads spread across these
 	queryKey    [protocol.KeySize]byte
 	responseKey [protocol.KeySize]byte
 	queryMode   protocol.QueryEncoding
@@ -320,7 +321,16 @@ func NewFetcher(domain, passphrase string, resolvers []string) (*Fetcher, error)
 	f.domains = []string{f.domain}
 	f.exchangeFn = func(ctx context.Context, m *dns.Msg, addr string) (*dns.Msg, time.Duration, error) {
 		c := &dns.Client{Timeout: f.timeout, Net: "udp"}
-		return c.ExchangeContext(ctx, m, addr)
+		// ExchangeContext sets a socket deadline but does not interrupt an
+		// already blocked read on cancellation. Each query owns its UDP socket.
+		conn, err := c.DialContext(ctx, addr)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer conn.Close()
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		defer stop()
+		return c.ExchangeWithConnContext(ctx, m, conn)
 	}
 	return f, nil
 }
@@ -765,8 +775,21 @@ func (f *Fetcher) pickWeightedResolvers(n int) []string {
 // scatterQuery sends qname to all given resolvers concurrently and returns
 // the first successful response. The winning response cancels the others.
 func (f *Fetcher) scatterQuery(ctx context.Context, resolvers []string, qname string) ([]byte, error) {
+	return f.scatterQueryChecked(ctx, resolvers, qname, nil)
+}
+
+// A decoded DNS envelope may still carry an invalid tunnel response.
+// Check it before cancelling other resolvers in the race.
+func (f *Fetcher) scatterQueryChecked(ctx context.Context, resolvers []string, qname string, check func([]byte) error) ([]byte, error) {
+	query := func(ctx context.Context, resolver string) ([]byte, error) {
+		data, err := f.queryResolver(ctx, resolver, qname)
+		if err == nil && check != nil {
+			err = check(data)
+		}
+		return data, err
+	}
 	if len(resolvers) == 1 {
-		return f.queryResolver(ctx, resolvers[0], qname)
+		return query(ctx, resolvers[0])
 	}
 	type result struct {
 		data []byte
@@ -787,7 +810,7 @@ func (f *Fetcher) scatterQuery(ctx context.Context, resolvers []string, qname st
 					return
 				}
 			}
-			data, err := f.queryResolver(subCtx, resolver, qname)
+			data, err := query(subCtx, resolver)
 			select {
 			case resultCh <- result{data, err}:
 			case <-subCtx.Done():
@@ -1490,6 +1513,10 @@ func (f *Fetcher) queryResolver(ctx context.Context, resolver, qname string) ([]
 	start := time.Now()
 	resp, err := f.exchangeResolver(ctx, resolver, qname)
 	latency := time.Since(start)
+	// A losing resolver race or cumulative ACK is not a DNS failure.
+	if ctx.Err() == context.Canceled {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		f.RecordFailure(resolver)
 		return nil, err

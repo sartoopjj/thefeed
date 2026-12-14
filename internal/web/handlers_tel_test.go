@@ -203,7 +203,7 @@ func TestMTPAdvRequiresVerifiedMetadata(t *testing.T) {
 // logging in again -- and it must stay opt-in and 0600 on restore.
 func TestBackupRoundTripsTelegramSession(t *testing.T) {
 	src := newTelTestServer(t)
-	want := []byte(`{"auth_key":"not-a-real-key"}`)
+	want := testBackupSession(t, 3)
 	// Stored the way the app stores it: sealed. The export has to go through
 	// the same layer to put the session, not ciphertext, into the backup.
 	if err := src.tel.sessionFile().StoreSession(context.Background(), want); err != nil {

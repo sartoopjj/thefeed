@@ -24,6 +24,9 @@ type DialogFilter struct {
 // DialogPage is one page of conversations plus where to continue from.
 type DialogPage struct {
 	Dialogs []Dialog `json:"dialogs"`
+	// Complete is set only for a full reply whose rows were all mapped.
+	Complete bool     `json:"-"`
+	Gone     []string `json:"gone,omitempty"`
 	// More says another page exists; the Next* values feed the request for it.
 	More       bool `json:"more"`
 	NextDate   int  `json:"nextDate,omitempty"`
@@ -71,7 +74,13 @@ func (b *Bridge) Dialogs(ctx context.Context, filter DialogFilter) (*DialogPage,
 	if err != nil {
 		return nil, err
 	}
-	return dialogPageFrom(res, limit, b.notifyDefaults(ctx)), nil
+	page := dialogPageFrom(res, limit, b.notifyDefaults(ctx))
+	for _, row := range page.Dialogs {
+		if row.Peer.Protected {
+			b.invalidateAttachmentPeer(api, mappedPeerKey(row.Peer))
+		}
+	}
+	return page, nil
 }
 
 // dialogPageFrom maps a reply and works out how to ask for the next page.
@@ -83,6 +92,7 @@ func dialogPageFrom(res tg.MessagesDialogsClass, limit int, def NotifyDefaults) 
 	switch d := res.(type) {
 	case *tg.MessagesDialogs:
 		raw, msgs = d.Dialogs, d.Messages
+		page.Complete = len(raw) == len(page.Dialogs)
 	case *tg.MessagesDialogsSlice:
 		raw, msgs = d.Dialogs, d.Messages
 		page.TotalKnown = d.Count
@@ -416,10 +426,25 @@ const (
 // History fetches messages newest first. offsetID pages backwards from the
 // oldest id held; minID tops a cached conversation up with only what is newer.
 func (b *Bridge) History(ctx context.Context, peer Peer, limit, offsetID, minID int) ([]Message, error) {
+	page, err := b.HistoryPage(ctx, peer, limit, offsetID, minID)
+	return page.Messages, err
+}
+
+type HistoryPage struct {
+	Messages   []Message
+	ChannelPTS int
+	Left       bool
+}
+
+func (b *Bridge) HistoryPage(ctx context.Context, peer Peer, limit, offsetID, minID int) (HistoryPage, error) {
 	_, api, err := b.snapshot()
 	if err != nil {
-		return nil, err
+		return HistoryPage{}, err
 	}
+	b.mu.Lock()
+	cursor, generation := b.attachmentCursor, b.attachmentGeneration
+	b.mu.Unlock()
+	started := time.Now()
 	limit = clampLimit(limit, defaultHistoryLimit, maxHistoryLimit)
 	res, err := api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
 		Peer:     peer.inputPeer(),
@@ -428,9 +453,15 @@ func (b *Bridge) History(ctx context.Context, peer Peer, limit, offsetID, minID 
 		MinID:    minID,
 	})
 	if err != nil {
-		return nil, err
+		return HistoryPage{}, err
 	}
-	return messagesFrom(res), nil
+	b.rememberAttachmentRefs(api, cursor, generation, started, res, peer)
+	page := HistoryPage{Messages: messagesFrom(res)}
+	if channel, ok := res.(*tg.MessagesChannelMessages); ok && peer.ChannelBased() {
+		page.ChannelPTS = channel.Pts
+		_, page.Left = leftChannels(channel.Chats)[peer.ID]
+	}
+	return page, nil
 }
 
 // DeleteChat removes the conversation from the account. revoke also deletes it
@@ -440,6 +471,7 @@ func (b *Bridge) DeleteChat(ctx context.Context, peer Peer, revoke bool) error {
 	if err != nil {
 		return err
 	}
+	b.invalidateAttachmentPeer(api, mappedPeerKey(peer))
 	switch {
 	case peer.Direct:
 		// Direct messages to a channel: removed from the list only, by the

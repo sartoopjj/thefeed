@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/tg"
 )
 
@@ -18,6 +19,48 @@ func TestDeletesAreHarvested(t *testing.T) {
 	want := []Deletion{{IDs: []int{4, 5}}, {ChannelID: 77, IDs: []int{9}}}
 	if !reflect.DeepEqual(h.Deleted, want) {
 		t.Fatalf("got %+v, want %+v", h.Deleted, want)
+	}
+}
+
+func TestDifferenceDropsGroupsLeftElsewhere(t *testing.T) {
+	h := otherUpdates([]tg.UpdateClass{&tg.UpdateChat{ChatID: 8}}, nil, []tg.ChatClass{
+		&tg.Chat{ID: 8, Left: true},
+		&tg.ChatForbidden{ID: 9},
+		&tg.Chat{ID: 10},
+	}, NotifyDefaults{})
+	want := []Peer{{Kind: PeerGroup, ID: 8}, {Kind: PeerGroup, ID: 9}}
+	if !reflect.DeepEqual(h.Gone, want) {
+		t.Fatalf("got %+v, want %+v", h.Gone, want)
+	}
+}
+
+func TestChannelDeletesUsesIndependentCursor(t *testing.T) {
+	b, mock := mockBridge(t)
+	mock.ExpectFunc(func(in bin.Encoder) {
+		r, ok := in.(*tg.UpdatesGetChannelDifferenceRequest)
+		if !ok || r.Pts != 21 || r.Channel.(*tg.InputChannel).ChannelID != 77 {
+			t.Fatalf("unexpected route or cursor: %+v", in)
+		}
+	}).ThenResult(&tg.UpdatesChannelDifference{
+		Pts: 23, OtherUpdates: []tg.UpdateClass{
+			&tg.UpdateDeleteChannelMessages{ChannelID: 77, Messages: []int{9}},
+			&tg.UpdateDeleteChannelMessages{ChannelID: 88, Messages: []int{10}},
+		},
+	})
+	ids, next, err := b.ChannelDeletes(t.Context(), Peer{ID: 77, Kind: PeerChannel}, 21)
+	if err != nil || next != 23 || !reflect.DeepEqual(ids, []int{9}) {
+		t.Fatalf("ids %v, pts %v, error %v", ids, next, err)
+	}
+}
+
+func TestMissingChannelMessagesRequiresPlaceholder(t *testing.T) {
+	b, mock := mockBridge(t)
+	mock.Expect().ThenResult(&tg.MessagesChannelMessages{Messages: []tg.MessageClass{
+		&tg.MessageEmpty{ID: 5}, &tg.MessageEmpty{ID: 99},
+	}})
+	ids, err := b.MissingChannelMessages(t.Context(), Peer{ID: 77, Kind: PeerChannel}, []int{5, 6})
+	if err != nil || !reflect.DeepEqual(ids, []int{5}) {
+		t.Fatalf("ids %v, error %v", ids, err)
 	}
 }
 

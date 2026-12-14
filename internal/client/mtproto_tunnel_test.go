@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sartoopjj/thefeed/internal/protocol"
@@ -26,9 +27,10 @@ type fakeTunnelServer struct {
 	down    []byte // queued for the client
 	downOff uint16 // stream offset of down[0]
 
-	chunk   int  // chunk size advertised at OPEN
-	maxDown int  // bytes per reply (a DNS response holds ~600)
-	status  byte // status to report on the next data reply
+	ahead   map[uint16][]byte // optional relay-style reassembly for timing tests
+	chunk   int               // chunk size advertised at OPEN
+	maxDown int               // bytes per reply (a DNS response holds ~600)
+	status  byte              // status to report on the next data reply
 
 	// Fault injection.
 	replayEvery int  // deliver every Nth request twice (a lost reply, then a retry)
@@ -113,6 +115,14 @@ func (s *fakeTunnelServer) handle(plain []byte) []byte {
 		if req.UpSeq == s.upOff {
 			s.up = append(s.up, req.Chunk...)
 			s.upOff += uint16(len(req.Chunk))
+			for len(s.ahead[s.upOff]) > 0 {
+				chunk := s.ahead[s.upOff]
+				delete(s.ahead, s.upOff)
+				s.up = append(s.up, chunk...)
+				s.upOff += uint16(len(chunk))
+			}
+		} else if s.ahead != nil && protocol.MTPSeqDelta(s.upOff, req.UpSeq) > 0 {
+			s.ahead[req.UpSeq] = req.Chunk
 		}
 	}
 
@@ -831,6 +841,7 @@ func TestTunnelWindowOverlapsQueries(t *testing.T) {
 		s := newFakeServer()
 		s.chunk = 16
 		s.latency = rtt
+		s.ahead = make(map[uint16][]byte)
 		c, err := DialTunnel(context.Background(), s.exchange, 2, TunnelOptions{
 			Chunk: 16, IdlePoll: 10 * time.Millisecond,
 			MaxIdlePoll: 50 * time.Millisecond, Window: window,
@@ -934,37 +945,13 @@ func TestTunnelReportsProgressForASplitWrite(t *testing.T) {
 
 // A lossy link must not kill a tunnel that is moving data.
 //
-// The death budget counts consecutive failed batches, and a batch is a whole
-// WINDOW that exchangeBatch calls failed if any one cell did. Reset it only on
-// a flawless window and a link dropping one cell in three climbs the counter
-// on batches that are delivering most of their cells.
-//
-// One in three is worse than any real link; the point is that loss alone, at
-// any rate, must never end a tunnel that is making progress.
+// A healthy offset must not spend another offset's retry budget.
 func TestTunnelSurvivesLossWhileMakingProgress(t *testing.T) {
 	s := newFakeServer()
 	s.chunk = 8     // many cells per message, so one write is many batches
 	s.dropEvery = 3 // one query in three never arrives
-	// A real window, as production uses (Window: cur.InFlight()). With the
-	// harness default of one cell per batch the bug cannot appear at all: a
-	// batch either wholly succeeds or wholly fails, so there is no such thing
-	// as a batch that failed while still making progress.
 	c := dialFakeWindow(t, s, 16)
-	// The fake server accepts upstream strictly in order, so a window lands one
-	// cell per round here. Far more time than it needs (about ten seconds):
-	// the point is that the tunnel SURVIVES sustained loss, not how fast.
-	//
-	// KNOWN FLAKE, roughly 2 runs in 10 of the full -race suite and never when
-	// run alone. It is not this deadline -- the failures land near 40s, and
-	// that is what the retry ladder costs when the budget runs out (12 batches
-	// at n*500ms, capped at 5s). Which cell of a 16-wide window gets dropped
-	// depends on goroutine scheduling, because the harness drops every Nth
-	// CALL rather than every Nth cell; on a loaded machine the window's
-	// leading cell can lose repeatedly, and no progress means no budget reset.
-	// Keying the drop to the cell's sequence number instead would make it
-	// deterministic under any load.
-	_ = c.SetWriteDeadline(time.Now().Add(180 * time.Second))
-
+	_ = c.SetWriteDeadline(time.Now().Add(90 * time.Second))
 	msg := abridgedFrame(bytes.Repeat([]byte("abcdefgh"), 40))
 	n, err := c.Write(msg)
 	if err != nil {
@@ -978,9 +965,9 @@ func TestTunnelSurvivesLossWhileMakingProgress(t *testing.T) {
 			len(got), len(msg))
 	}
 	// It has to have been a real test of the budget, not a lucky clean run.
-	if dropped := s.dropped(); dropped <= mtpBatchRetries {
+	if dropped := s.dropped(); dropped <= mtpStreamAttempts {
 		t.Fatalf("only %d queries were dropped; the budget of %d was never under pressure",
-			dropped, mtpBatchRetries)
+			dropped, mtpStreamAttempts)
 	}
 	// Still usable afterwards: the budget was cleared, not merely survived.
 	if _, err := c.Write(abridgedFrame([]byte("and another"))); err != nil {
@@ -988,30 +975,23 @@ func TestTunnelSurvivesLossWhileMakingProgress(t *testing.T) {
 	}
 }
 
-// The budget still has to exist: a link that delivers nothing must be given up
-// on rather than retried for ever.
-//
-// Tested at the counter rather than through a write, because exhausting it for
-// real means sitting through the whole backoff ladder -- about forty seconds of
-// sleeping that proves nothing the counter does not.
 func TestTunnelRetryBudgetStillEnds(t *testing.T) {
-	s := newFakeServer()
-	c := dialFake(t, s)
-	c.mu.Lock()
-	c.batchFails = mtpBatchRetries
-	c.mu.Unlock()
-	// One past the budget: refused outright, with no backoff to wait through.
-	if c.retryBatch() {
-		t.Fatal("past the budget the tunnel must be given up on, not retried for ever")
-	}
-	// And progress must genuinely clear it, or the fix above is a no-op.
-	c.resetRetries()
-	c.mu.Lock()
-	n := c.batchFails
-	c.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("batchFails = %d after a reset, want 0", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		for _, successAt := range []int{11, 20, 21} {
+			attempts := 0
+			c := TunnelConn{ex: func(ctx context.Context, b []byte) ([]byte, error) {
+				attempts++
+				if attempts == successAt {
+					return protocol.BuildMTPReply(protocol.MTPReply{}), nil
+				}
+				return nil, context.DeadlineExceeded
+			}}
+			_, err := c.exchangeCell(t.Context(), cell{plain: protocol.BuildMTPPoll(0)})
+			if attempts != min(successAt, 20) || (err != nil) != (successAt > 20) {
+				t.Fatalf("success at %d: attempts=%d err=%v", successAt, attempts, err)
+			}
+		}
+	})
 }
 
 // A reply that will not open must not kill the session.

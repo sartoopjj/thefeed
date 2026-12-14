@@ -10,7 +10,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/transport"
 )
@@ -33,8 +35,9 @@ var ErrNoCDNOverTunnel = errors.New("tgbridge: CDN data centres are not reachabl
 // obfuscation layer -- the relay carries the raw stream and the transport
 // handshake stays end-to-end between this client and Telegram.
 type tunnelResolver struct {
-	dial  Dialer
-	proto dcs.Protocol
+	dial      Dialer
+	mediaDial Dialer
+	proto     dcs.Protocol
 }
 
 // NewResolver returns a dcs.Resolver that reaches Telegram through dial.
@@ -43,10 +46,14 @@ type tunnelResolver struct {
 // DNS every byte is part of a query name, and abridged spends 1 length byte
 // per message where intermediate spends 4.
 func NewResolver(dial Dialer) (dcs.Resolver, error) {
+	return newResolver(dial, nil)
+}
+
+func newResolver(dial, mediaDial Dialer) (dcs.Resolver, error) {
 	if dial == nil {
 		return nil, errors.New("tgbridge: no dialer")
 	}
-	return tunnelResolver{dial: dial, proto: transport.Abridged}, nil
+	return tunnelResolver{dial: dial, mediaDial: mediaDial, proto: transport.Abridged}, nil
 }
 
 func (r tunnelResolver) connect(ctx context.Context, dc int) (transport.Conn, error) {
@@ -59,7 +66,29 @@ func (r tunnelResolver) connect(ctx context.Context, dc int) (transport.Conn, er
 		conn.Close()
 		return nil, err
 	}
+	if tracker, ok := conn.(interface{ TrackWriteAcknowledgements(func(int)) func() }); ok {
+		return &uploadTrackedConn{Conn: tc, track: tracker.TrackWriteAcknowledgements}, nil
+	}
 	return tc, nil
+}
+
+type uploadTrackedConn struct {
+	transport.Conn
+	mu    sync.Mutex
+	track func(func(int)) func()
+}
+
+func (c *uploadTrackedConn) Send(ctx context.Context, b *bin.Buffer) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if report, ok := ctx.Value(uploadPartProgressKey{}).(func(int, int)); ok {
+		size := b.Len()
+		if size > 0 {
+			stop := c.track(func(n int) { report(min(n, size), size) })
+			defer stop()
+		}
+	}
+	return c.Conn.Send(ctx, b)
 }
 
 func (r tunnelResolver) Primary(ctx context.Context, dc int, _ dcs.List) (transport.Conn, error) {
@@ -70,6 +99,9 @@ func (r tunnelResolver) Primary(ctx context.Context, dc int, _ dcs.List) (transp
 // primary address, which serves media requests too, just without the
 // media-optimised endpoint.
 func (r tunnelResolver) MediaOnly(ctx context.Context, dc int, _ dcs.List) (transport.Conn, error) {
+	if r.mediaDial != nil {
+		r.dial = r.mediaDial
+	}
 	return r.connect(ctx, dc)
 }
 

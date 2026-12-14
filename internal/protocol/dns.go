@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -235,19 +236,22 @@ func splitMultiLabel(h string) []string {
 	return []string{h[:split], h[split:]}
 }
 
+// ErrQueryNameTooLong indicates that the encoded question exceeds a DNS limit.
+var ErrQueryNameTooLong = errors.New("DNS query name too long")
+
 func joinQName(labels []string, domain string) (string, error) {
 	for _, l := range labels {
 		if len(l) == 0 {
 			return "", fmt.Errorf("empty label")
 		}
 		if len(l) > maxDNSLabelLen {
-			return "", fmt.Errorf("label too long: %d", len(l))
+			return "", fmt.Errorf("%w: label has %d bytes", ErrQueryNameTooLong, len(l))
 		}
 	}
 
 	qname := strings.Join(append(labels, domain), ".")
 	if len(qname) > maxDNSNameLen {
-		return "", fmt.Errorf("query name too long: %d", len(qname))
+		return "", fmt.Errorf("%w: name has %d bytes", ErrQueryNameTooLong, len(qname))
 	}
 	return qname, nil
 }

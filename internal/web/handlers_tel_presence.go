@@ -13,7 +13,7 @@ import (
 
 // handleTelStatus reports the user online or offline.
 func (s *Server) handleTelStatus(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -35,7 +35,7 @@ func (s *Server) handleTelStatus(w http.ResponseWriter, r *http.Request) {
 
 // handleTelTyping shows "typing…" in one conversation.
 func (s *Server) handleTelTyping(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}

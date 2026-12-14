@@ -429,6 +429,7 @@ function initFloatHeaderMetric() {
     syncChatBadge();
     setActiveTab('feed');
     applyTmNoteState();
+    if (typeof telPageAccount !== 'undefined' && telPageAccount) navTo('tel');
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
   else go();

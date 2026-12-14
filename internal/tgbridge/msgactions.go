@@ -28,6 +28,7 @@ func (b *Bridge) EditText(ctx context.Context, peer Peer, msgID int, text string
 	}
 	req := &tg.MessagesEditMessageRequest{Peer: peer.inputPeer(), ID: msgID}
 	req.SetMessage(text)
+	b.invalidateAttachmentPeer(api, mappedPeerKey(peer))
 	_, err = api.MessagesEditMessage(ctx, req)
 	return err
 }
@@ -40,6 +41,7 @@ func (b *Bridge) DeleteMessages(ctx context.Context, peer Peer, ids []int, revok
 	if err != nil {
 		return err
 	}
+	b.invalidateAttachmentPeer(api, mappedPeerKey(peer))
 	if peer.ChannelBased() {
 		_, err = api.ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{
 			Channel: &tg.InputChannel{ChannelID: peer.ID, AccessHash: peer.AccessHash}, ID: ids,

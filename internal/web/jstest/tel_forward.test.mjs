@@ -32,14 +32,14 @@ function harness(peer, msgs, answer, fetchedTarget) {
   const state = { peer, dialogs: [chan, alex, book, paid].map((p) => ({ peer: p })) };
   const seen = { sheet: '', calls: [], toasts: [], merged: null, touched: null, renders: 0, list: { innerHTML: '' }, opts: [] };
   const sheetEl = { querySelectorAll: () => seen.opts };
-  const api = new Function('telState', 'telThread', 'telPeerKey', 'telSheet', 'telSheetItem', 'telT', 'telCloseSheet',
+  const api = new Function('telAttachments', 'telState', 'telThread', 'telPeerKey', 'telSheet', 'telSheetItem', 'telT', 'telCloseSheet',
     'telRender', 'telWhenIdle', 'telOp', 'telCall', 'telTouchPreview', 'telMergeMessages', 'telDialogFor', 'telEsc',
     'telAttrQ', 'telAvatar', 'telSafeText', 'icon', 'hydrateIcons', 'showToast', 'document', 'seen', 'jsStr',
     fn('telFindMsg') + fn('telProtected') + fn('telChannelBased') + fn('telCanDelete') + fn('telMsgMenu') + fn('telHasMsgMenu') +
     fn('telPeerTitle') + fn('telPeerAvatar') + fn('telForwardTargets') + fn('telForwardListHTML') + fn('telFwdOption') + fn('telStartForward') +
     fn('telForwardOption') + fn('telForwardFilter') + fn('telDoForward') + fn('telFwdHTML') +
     '; return { has: telHasMsgMenu, menu: telMsgMenu, start: telStartForward, opt: telForwardOption, filter: telForwardFilter, go: telDoForward, fwd: telFwdHTML, targets: telForwardTargets };',
-  )(state, (k) => threads[k] || (threads[k] = { msgs: [] }), key, (h) => { seen.sheet = h; },
+  )(new Map(), state, (k) => threads[k] || (threads[k] = { msgs: [] }), key, (h) => { seen.sheet = h; },
     (i, label, on) => '<' + i + ' ' + on + '>' + label + '</>', (k) => '[' + k + ']', () => {}, () => { seen.renders++; },
     async () => {}, async (l, f) => f(), async (url, body) => { seen.calls.push([url, body]); return answer; },
     (k, th) => { seen.touched = k; }, (th, m) => { seen.merged = m; th.msgs.push(...m); },

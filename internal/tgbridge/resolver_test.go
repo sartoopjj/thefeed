@@ -8,12 +8,62 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/proto/codec"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram/dcs"
+	"github.com/gotd/td/transport"
 )
+
+type testSendingTransport struct {
+	transport.Conn
+	send func(*bin.Buffer) error
+}
+
+func (c testSendingTransport) Send(_ context.Context, b *bin.Buffer) error {
+	return c.send(b)
+}
+
+func TestUploadWireTrackingFollowsItsOwnSend(t *testing.T) {
+	var callback func(int)
+	conn := &uploadTrackedConn{
+		Conn: testSendingTransport{send: func(b *bin.Buffer) error {
+			if callback != nil {
+				callback(b.Len() / 2)
+			}
+			return nil
+		}},
+		track: func(update func(int)) func() {
+			callback = update
+			return func() { callback = nil }
+		},
+	}
+	var workers sync.WaitGroup
+	for _, size := range []int{100, 200, 300} {
+		workers.Go(func() {
+			ctx := t.Context()
+			calls := 0
+			if size != 200 {
+				ctx = context.WithValue(ctx, uploadPartProgressKey{}, func(sent, total int) {
+					calls++
+					if total != size || sent != size/2 {
+						t.Errorf("send size %d received another send's progress %d/%d", size, sent, total)
+					}
+				})
+			}
+			if err := conn.Send(ctx, &bin.Buffer{Buf: make([]byte, size)}); err != nil {
+				t.Error(err)
+			}
+			if size != 200 && calls != 1 {
+				t.Errorf("send size %d received %d progress events", size, calls)
+			}
+		})
+	}
+	workers.Wait()
+}
 
 // The relay addresses data centres by id, so the resolver must pass the id
 // straight through -- no address list, no racing dial.
@@ -198,4 +248,28 @@ func TestSessionFileRoundTripAndPermissions(t *testing.T) {
 			t.Fatalf("session mode %o, want 600", perm)
 		}
 	}
+}
+
+func TestMediaDialKeepsPrimaryTunnel(t *testing.T) {
+	primary := func(context.Context, int) (net.Conn, error) {
+		t.Fatal("media reused primary relay session")
+		return nil, nil
+	}
+	media := func(_ context.Context, dc int) (net.Conn, error) {
+		if dc != 4 {
+			t.Fatalf("wrong media DC %d", dc)
+		}
+		cl, srv := net.Pipe()
+		go func() { defer srv.Close(); io.Copy(io.Discard, srv) }()
+		return cl, nil
+	}
+	r, err := newResolver(primary, media)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := r.MediaOnly(t.Context(), 4, dcs.List{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
 }

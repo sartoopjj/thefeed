@@ -16,7 +16,7 @@ import (
 
 func TestBackupRestoreReSealsOnTheNewDevice(t *testing.T) {
 	const pw = "pw-for-proof"
-	secret := []byte(`{"auth_key":"SENTINEL-SESSION-VALUE"}`)
+	secret := testBackupSession(t, 1)
 
 	a := t.TempDir()
 	src := &Server{dataDir: a}
@@ -103,5 +103,90 @@ func TestBackupRestoreReSealsOnTheNewDevice(t *testing.T) {
 	cacheRaw, _ := os.ReadFile(telCachePath(dst.tel.dir))
 	if strings.Contains(string(cacheRaw), "SENTINEL-PREVIEW") {
 		t.Fatal("the restored cache is readable on disk")
+	}
+}
+
+func TestLegacyTelegramCacheRequiresMatchingSession(t *testing.T) {
+	active := testBackupSession(t, 1)
+	for _, tc := range []struct {
+		name    string
+		session []byte
+		skip    int
+	}{
+		{"unbound", nil, 1},
+		{"other", testBackupSession(t, 2), 1},
+		{"same", active, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := newTelTestServer(t)
+			if err := dst.tel.sessionFile().StoreSession(t.Context(), active); err != nil {
+				t.Fatal(err)
+			}
+			dst.tel.store().PutDialogs([]tgbridge.Dialog{{Peer: tgbridge.Peer{Kind: tgbridge.PeerUser, ID: 10}}})
+			cache := loadTelCache(t.TempDir())
+			cache.PutDialogs([]tgbridge.Dialog{{Peer: tgbridge.Peer{Kind: tgbridge.PeerUser, ID: 20}}})
+			data, err := cache.export()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := restoreTelegramFixture(t, dst, backupSections{Telegram: tc.session, TelegramCache: data}, "telegramCache")
+			var result struct{ TelegramCachesSkipped int }
+			rows := dst.tel.store().Dialogs()
+			if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.TelegramCachesSkipped != tc.skip || len(rows) != 1 || rows[0].Peer.ID != int64(20-10*tc.skip) {
+				t.Fatalf("restore status %d, skipped %d, rows %+v", rec.Code, result.TelegramCachesSkipped, rows)
+			}
+		})
+	}
+}
+
+func testBackupSession(t *testing.T, value byte) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"Version": 1, "Data": map[string]any{"AuthKey": bytes.Repeat([]byte{value}, 256)}, "marker": "SENTINEL-SESSION-VALUE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func restoreTelegramFixture(t *testing.T, dst *Server, sec backupSections, section string) *httptest.ResponseRecorder {
+	t.Helper()
+	const pw = "test-backup"
+	plain, err := json.Marshal(backupPayload{Version: 1, Sections: sec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	salt := make([]byte, 16)
+	blob := append(append([]byte(backupMagic), salt...), sealBytes(deriveKEK(pw, salt), plain)...)
+	form, contentType := backupMultipart(t, blob, pw, []string{section})
+	req := httptest.NewRequest(http.MethodPost, "/", form)
+	req.Header.Set("Content-Type", contentType)
+	rec := httptest.NewRecorder()
+	dst.handleBackupRestore(rec, req)
+
+	return rec
+}
+
+func TestInvalidTelegramSessionLeavesCurrentAccountIntact(t *testing.T) {
+	active := testBackupSession(t, 1)
+	for _, tc := range []struct {
+		name string
+		sec  backupSections
+	}{
+		{"primary", backupSections{Telegram: []byte("{}")}},
+		{"additional", backupSections{Telegram: testBackupSession(t, 2), TelegramAccounts: []backupTelegramAccount{{Session: []byte("{}")}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := newTelTestServer(t)
+			if err := dst.tel.sessionFile().StoreSession(t.Context(), active); err != nil {
+				t.Fatal(err)
+			}
+			dst.tel.store().PutDialogs([]tgbridge.Dialog{{Peer: tgbridge.Peer{Kind: tgbridge.PeerUser, ID: 10}}})
+			rec := restoreTelegramFixture(t, dst, tc.sec, "telegram")
+			got, err := dst.tel.sessionFile().LoadSession(t.Context())
+			rows := dst.tel.store().Dialogs()
+			if rec.Code != http.StatusBadRequest || err != nil || !bytes.Equal(got, active) || len(rows) != 1 || rows[0].Peer.ID != 10 {
+				t.Fatalf("restore status %d, original session kept %v, dialogs %d", rec.Code, bytes.Equal(got, active), len(rows))
+			}
+		})
 	}
 }

@@ -28,7 +28,7 @@ func (c *telCache) EditText(key string, id int, text string, at int) {
 
 // handleTelEdit replaces the text of one of this account's messages.
 func (s *Server) handleTelEdit(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -75,7 +75,7 @@ func (s *Server) handleTelEdit(w http.ResponseWriter, r *http.Request) {
 // handleTelDeleteMessages deletes messages, for this account only or, where
 // Telegram allows it, for everyone.
 func (s *Server) handleTelDeleteMessages(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}
@@ -122,7 +122,7 @@ const telForwardMax = 100
 // handleTelForward forwards messages to another conversation in one call, with
 // Telegram's forward options riding on it.
 func (s *Server) handleTelForward(w http.ResponseWriter, r *http.Request) {
-	h := s.telHubOrFail(w)
+	h := s.telHubOrFail(w, r)
 	if h == nil {
 		return
 	}

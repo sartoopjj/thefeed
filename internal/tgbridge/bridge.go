@@ -29,7 +29,11 @@ type Bridge struct {
 	notifyDef NotifyDefaults
 	notifyOK  bool
 	// notifyAt is when the last READ FAILED, for spacing out retries.
-	notifyAt time.Time
+	notifyAt             time.Time
+	attachmentRefs       attachmentRefs
+	attachmentCursor     UpdateState
+	attachmentGeneration uint64
+	selfID               int64 // confirmed by Telegram on the current session
 }
 
 // NewBridge creates an idle bridge. Call Start to connect.
@@ -55,6 +59,10 @@ func (b *Bridge) Start(ctx context.Context, opts Options) error {
 	b.stop = cancel
 	b.done = done
 	b.notifyOK, b.notifyAt = false, time.Time{} // a new connection re-reads them
+	b.attachmentRefs = attachmentRefs{}
+	b.attachmentCursor = UpdateState{}
+	b.attachmentGeneration++
+	b.selfID = 0
 	b.mu.Unlock()
 
 	go func() {
@@ -124,11 +132,25 @@ func (b *Bridge) snapshot() (*telegram.Client, *tg.Client, error) {
 
 // AuthStatus reports whether this session is signed in, and as whom.
 func (b *Bridge) AuthStatus(ctx context.Context) (*auth.Status, error) {
-	client, _, err := b.snapshot()
+	b.mu.Lock()
+	generation := b.attachmentGeneration
+	b.mu.Unlock()
+	client, api, err := b.snapshot()
 	if err != nil {
 		return nil, err
 	}
-	return client.Auth().Status(ctx)
+	status, err := client.Auth().Status(ctx)
+	if err == nil {
+		b.mu.Lock()
+		if b.api == api && b.attachmentGeneration == generation {
+			b.selfID = 0
+			if status.Authorized && status.User != nil {
+				b.selfID = status.User.ID
+			}
+		}
+		b.mu.Unlock()
+	}
+	return status, err
 }
 
 // SendCode asks Telegram to send a login code to the user's own device. The
@@ -231,6 +253,12 @@ func (b *Bridge) LogOut(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	b.mu.Lock()
+	b.attachmentRefs = attachmentRefs{}
+	b.attachmentCursor = UpdateState{}
+	b.attachmentGeneration++
+	b.selfID = 0
+	b.mu.Unlock()
 	_, err = api.AuthLogOut(ctx)
 	return err
 }

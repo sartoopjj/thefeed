@@ -3,6 +3,7 @@ package tgbridge
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/gotd/td/tg"
 )
@@ -43,10 +44,12 @@ func (b *Bridge) PeerInfo(ctx context.Context, peer Peer) (PeerInfo, error) {
 		return PeerInfo{}, err
 	}
 	if peer.Kind == PeerUser || peer.Kind == PeerBot {
+		started := time.Now()
 		full, err := api.UsersGetFullUser(ctx, &tg.InputUser{UserID: peer.ID, AccessHash: peer.AccessHash})
 		if err != nil {
 			return PeerInfo{}, err
 		}
+		b.applyAttachmentPolicy(api, peer, started, privateAttachmentAllowed(full.FullUser, peer))
 		return PeerInfo{About: full.FullUser.About}, nil
 	}
 	if !peer.ChannelBased() {

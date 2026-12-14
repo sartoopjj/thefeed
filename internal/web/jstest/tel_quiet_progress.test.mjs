@@ -23,7 +23,7 @@ const grab = (name) => src.match(new RegExp('(?:async )?function ' + name + '\\(
 // --- the strip itself -------------------------------------------------------
 
 // Runs the real telPaintProgress against a stand-in strip.
-function paint(state) {
+function paint(state, transfer = null) {
   let shown = null;
   const label = { textContent: '' };
   const wrap = {
@@ -31,9 +31,9 @@ function paint(state) {
     querySelector: (s) => (s === '.tel-prog-label' ? label : s === '.tel-prog-fill' ? { style: {} } : null),
   };
   const document = { querySelectorAll: (s) => (s === '.tel-prog-wrap' ? [wrap] : []) };
-  new Function('telState', 'telT', 'telFmtBytes', 'telSafeText', 'telPhaseLabel', 'telProgShow', 'document',
+  new Function('telState', 'telT', 'telFmtBytes', 'telSafeText', 'telPhaseLabel', 'telProgShow', 'document', 'telFileTransfer', 'telAboutCtl',
     grab('telPaintProgress') + '\ntelPaintProgress();')(
-    state, (k) => '[' + k + ']', String, String, () => '[phase]', (on) => { shown = on; }, document);
+    state, (k) => '[' + k + ']', String, String, () => '[phase]', (on) => { shown = on; }, document, () => transfer, null);
   return { shown, label: label.textContent };
 }
 
@@ -47,7 +47,25 @@ function paint(state) {
   const p = paint({ info: { connected: true }, adBusy: true, busy: true, busyLabel: 'tel_sending' });
   eq('an operation names itself, not the ad', p.label.startsWith('[tel_sending]'), true);
 }
+for (const sentCells of [0, 7, 0]) {
+  const p = paint({busy:true, busyLabel:'tel_sending_code', info:{sentCells, totalCells:12}});
+  eq('login ignores unrelated message counters', p.label, '[tel_sending_code] · [tel_awaiting_reply]');
+}
 eq('idle stays down', paint({ info: { connected: true } }).shown, false);
+
+for (const downLeft of [0, 2048]) {
+  const state = {
+    busy:true, busyLabel:'tel_loading_messages',
+    info:{fileTransfer:true, sentCells:818, totalCells:1492, downLeft},
+  };
+  eq('a transfer from another tab never lends its counters to history',
+    paint(state).label, '[tel_loading_messages] · [tel_awaiting_reply]');
+  eq('a local upload uses its own file progress', paint(state, {label:'Upload · 50%', pct:50}).label,
+    'Upload · 50%');
+  state.info.fileTransfer = false;
+  eq('ordinary history keeps its query or byte progress', paint(state).label,
+    '[tel_loading_messages] · ' + (downLeft ? '[tel_receiving]' : '[tel_of_queries]'));
+}
 
 // The live query counter is re-read only while something runs.
 
