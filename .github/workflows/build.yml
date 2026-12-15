@@ -513,3 +513,87 @@ jobs:
             **macOS `.dmg` (preview, macOS 11+):** universal binary (Intel + Apple Silicon), unsigned. After dragging Thefeed.app into Applications, the first launch needs right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/Thefeed.app` to clear Gatekeeper. CLI users can still grab the bare `thefeed-server` / `thefeed-client` binaries above.
 
             **Windows (10/11):** the `.exe` is **unsigned**, so SmartScreen shows *"Windows protected your PC"* and Defender may flag it as a false positive — DNS-tunneling tools commonly trip AV heuristics; **this is not malware**. Click **More info → Run anyway**, and if it's quarantined restore it from Defender → *Protection history*. Verify the SHA-256 below if unsure. — این هشدار طبیعی است (فایل امضای دیجیتال ندارد)؛ روی **More info → Run anyway** بزنید.
+
+  android-virustotal:
+    name: Submit Android release APKs to VirusTotal
+    needs: android-apk
+    # Public tag builds only. VirusTotal shares submitted files with its community.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.repository.private
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Download Android APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: thefeed-android-apk
+          path: artifacts
+
+      - name: Submit Android APKs to VirusTotal
+        continue-on-error: true
+        timeout-minutes: 18
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        shell: bash
+        run: |
+          if [[ -z "$VIRUSTOTAL_API_KEY" ]]; then
+            echo "VirusTotal submission skipped. Set the VIRUSTOTAL_API_KEY repository secret to enable it."
+            exit 0
+          fi
+
+          shopt -s nullglob
+          apks=(artifacts/thefeed-android-*.apk)
+          if (( ${#apks[@]} == 0 )); then
+            echo "::error::No release APKs found for VirusTotal"
+            exit 1
+          fi
+
+          api=https://www.virustotal.com/api/v3
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          last_request=-16
+          request() {
+            # The public API permits four requests per minute. Large APKs
+            # consume an extra request to obtain a one-time upload URL.
+            local wait=$((16 - (SECONDS - last_request)))
+            if (( wait > 0 )); then sleep "$wait"; fi
+            last_request=$SECONDS
+            curl --fail --silent --show-error --proto '=https' \
+              --connect-timeout 10 --max-time 75 --output "$response" \
+              --header "x-apikey: $VIRUSTOTAL_API_KEY" "$@"
+          }
+
+          failed=0
+          printf '### VirusTotal submissions\n\n' >> "$GITHUB_STEP_SUMMARY"
+          for apk in "${apks[@]}"; do
+            name=${apk##*/}
+            url=$api/files
+            if (( $(wc -c < "$apk") >= 32000000 )); then
+              if ! request "$api/files/upload_url" ||
+                  ! url=$(jq -er '.data | strings' "$response"); then
+                echo "::warning::Could not obtain a VirusTotal upload URL for $name"
+                failed=1
+                continue
+              fi
+              case "$url" in
+                https://www.virustotal.com/*) ;;
+                http://www.virustotal.com/*) url=https://${url#http://} ;;
+                *)
+                  echo "::warning::Unexpected VirusTotal upload host for $name"
+                  failed=1
+                  continue
+                  ;;
+              esac
+            fi
+            if request --form "file=@$apk" "$url" &&
+                jq -e '.data.type == "analysis" and (.data.id | type == "string" and length > 0)' "$response" >/dev/null; then
+              digest=$(sha256sum "$apk")
+              printf -- '- [%s](https://www.virustotal.com/gui/file/%s) — queued\n' \
+                "$name" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::VirusTotal did not accept $name"
+              printf -- '- %s — submission failed\n' "$name" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done
+          exit "$failed"
