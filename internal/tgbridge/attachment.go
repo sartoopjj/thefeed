@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,31 +29,80 @@ type Attachment struct {
 	MediaID    int64
 	EditDate   int
 	dc         int
+	photo      *tg.Photo
 	location   tg.InputFileLocationClass
 }
 
-// Choose the smallest complete downloadable JPEG. Progressive scan sizes
-// are cumulative offsets within one variant, so its full size is the largest offset.
-func photoVariant(photo *tg.Photo) (kind string, size int64) {
+// PhotoQuality describes a complete JPEG offered by Telegram.
+type PhotoQuality struct {
+	ID     string `json:"id"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	Size   int64  `json:"size"`
+}
+
+const PhotoQualityIDs = "abcdefghijklmnopqrstuvwxyz"
+
+func ValidPhotoQuality(id string) bool {
+	return id == "" || (len(id) == 1 && strings.Contains(PhotoQualityIDs, id))
+}
+
+func photoQualities(photo *tg.Photo) []PhotoQuality {
+	var qualities []PhotoQuality
 	for _, variant := range photo.Sizes {
-		var n int
-		switch v := variant.(type) {
-		case *tg.PhotoSize:
-			n = v.Size
-		case *tg.PhotoSizeProgressive:
-			for _, scan := range v.Sizes {
-				if scan > n {
-					n = scan
-				}
-			}
-		default:
+		q := PhotoQuality{ID: variant.GetType()}
+		if q.ID == "" || !ValidPhotoQuality(q.ID) {
 			continue
 		}
-		if n > 0 && (size == 0 || int64(n) < size) {
-			kind, size = variant.GetType(), int64(n)
+		switch v := variant.(type) {
+		case *tg.PhotoSize:
+			q.Width, q.Height, q.Size = v.W, v.H, int64(v.Size)
+		case *tg.PhotoSizeProgressive:
+			q.Width, q.Height = v.W, v.H
+			// Progressive scan sizes are offsets within one JPEG.
+			for _, scan := range v.Sizes {
+				q.Size = max(q.Size, int64(scan))
+			}
+		}
+		if q.Size > 0 {
+			qualities = append(qualities, q)
 		}
 	}
-	return
+	sort.SliceStable(qualities, func(i, j int) bool { return qualities[i].Size < qualities[j].Size })
+	return qualities
+}
+
+func photoVariant(photo *tg.Photo) (kind string, size int64) {
+	if sizes := photoQualities(photo); len(sizes) > 0 {
+		return sizes[0].ID, sizes[0].Size
+	}
+	return "", 0
+}
+
+type photoQualityKey struct{}
+
+func WithPhotoQuality(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, photoQualityKey{}, id)
+}
+
+func (a *Attachment) selectPhotoQuality(id string) (*Attachment, error) {
+	if id == "" {
+		return a, nil
+	}
+	if a.photo != nil {
+		for _, q := range photoQualities(a.photo) {
+			if q.ID == id {
+				chosen := *a
+				chosen.Size = q.Size
+				chosen.location = a.photo.AsInputPhotoFileLocation(q.ID)
+				return &chosen, nil
+			}
+		}
+	}
+	return nil, ErrAttachmentUnavailable
 }
 
 func photoDimensions(photo *tg.Photo) (width, height int) {
@@ -153,7 +203,7 @@ func messageFile(msg *tg.Message) *Attachment {
 			if size > 0 {
 				return &Attachment{
 					Name: fmt.Sprintf("photo-%d.jpg", p.ID), MIME: "image/jpeg",
-					Size: size, MediaID: p.ID, EditDate: msg.EditDate, dc: p.DCID, location: p.AsInputPhotoFileLocation(kind),
+					Size: size, MediaID: p.ID, EditDate: msg.EditDate, dc: p.DCID, photo: p, location: p.AsInputPhotoFileLocation(kind),
 				}
 			}
 		}
@@ -221,11 +271,16 @@ func (b *Bridge) downloadAttachment(ctx context.Context, peer Peer, id int, resu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	out, offset, err := begin(a)
+	quality, _ := ctx.Value(photoQualityKey{}).(string)
+	chosen, err := a.selectPhotoQuality(quality)
 	if err != nil {
 		return err
 	}
-	if offset == a.Size {
+	out, offset, err := begin(chosen)
+	if err != nil {
+		return err
+	}
+	if offset == chosen.Size {
 		return nil
 	}
 	fileAPI := api
@@ -237,7 +292,7 @@ func (b *Bridge) downloadAttachment(ctx context.Context, peer Peer, id int, resu
 		defer pool.Close()
 		fileAPI = tg.NewClient(pool)
 	}
-	err = a.streamFrom(ctx, fileAPI.UploadGetFile, out, offset)
+	err = chosen.streamFrom(ctx, fileAPI.UploadGetFile, out, offset)
 	if cached && tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID") {
 		// The next background attempt revalidates the message before
 		// resuming the authenticated local checkpoint.

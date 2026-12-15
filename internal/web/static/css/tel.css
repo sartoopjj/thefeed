@@ -1767,11 +1767,11 @@ a.tel-kbd-url:hover {
 }
 
 /* A quote you can follow should look like one. */
-.tel-reply {
+.tel-reply[role="button"] {
   cursor: pointer;
 }
 
-.tel-reply:hover {
+.tel-reply[role="button"]:hover {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
@@ -2157,6 +2157,40 @@ input.tel-fwd-search:focus {
   height: 100%;
 }
 
+.tel-photo-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding-inline: 6px;
+}
+
+.tel-photo-actions .media-action {
+  min-width: 0;
+  min-height: 44px;
+  padding-inline: 12px;
+}
+
+.tel-photo-actions .media-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tel-photo-actions .tel-photo-quality {
+  flex: 0 0 44px;
+  justify-content: center;
+  padding-inline: 0;
+}
+
+.media-lightbox .tel-lightbox-quality {
+  top: 10px;
+  height: 44px;
+  background: #303238;
+  color: #fff;
+  direction: ltr;
+}
+
 .tel-inline-player {
   width: 100%;
   min-width: 0;
@@ -2403,4 +2437,9 @@ tel-sticker {
   padding: 8px;
   font-size: 40px;
   cursor: pointer;
+}
+
+.tel-quality-measurements {
+  direction: ltr;
+  font-variant-numeric: tabular-nums;
 }

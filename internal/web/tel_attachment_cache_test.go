@@ -619,3 +619,107 @@ func TestTelCheckpointIsolationAndBackup(t *testing.T) {
 		t.Fatal(n, total, ready)
 	}
 }
+
+func TestRepeatedTelegramStickerUsesAccountCache(t *testing.T) {
+	s := newTelTestServer(t)
+	source := attachmentPeer
+	target := tgbridge.Peer{Kind: tgbridge.PeerUser, ID: 11}
+	sticker := tgbridge.Message{ID: 4, Media: tgbridge.MediaSticker, MediaID: 93, MediaSize: int64(len(attachmentText))}
+	s.tel.store().MergeThread(telCacheKey(source), []tgbridge.Message{sticker})
+	w := attachmentResponse(t, s.tel, source, sticker.ID, false, func(_ context.Context, _ tgbridge.Peer, _ int, begin func(*tgbridge.Attachment) (io.Writer, error)) error {
+		out, err := begin(&tgbridge.Attachment{Name: "sticker.webp", MIME: "image/webp", MediaID: sticker.MediaID, Size: sticker.MediaSize})
+		if err != nil {
+			return err
+		}
+		_, err = io.WriteString(out, attachmentText)
+		return err
+	})
+	if w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	s.tel = newTelHub(s, s.dataDir)
+	sticker.ID, sticker.EditDate = 9, 100
+	protected, timed, other, unknown, ordinary := sticker, sticker, sticker, sticker, sticker
+	protected.ID, protected.Protected = 10, true
+	timed.ID, timed.Timed = 11, true
+	other.ID, other.MediaID = 12, 94
+	unknown.ID, unknown.MediaID = 13, 0
+	ordinary.ID, ordinary.Media = 14, tgbridge.MediaFile
+	s.tel.store().MergeThread(telCacheKey(target), []tgbridge.Message{sticker, protected, timed, other, unknown, ordinary})
+
+	status, err := s.tel.attachmentJobRequest(target, sticker.ID, false, false, nil)
+	if err != nil || status.State != "ready" || status.Received != sticker.MediaSize {
+		t.Errorf("repeated sticker status %+v: %v", status, err)
+	}
+	hit := attachmentResponse(t, s.tel, target, sticker.ID, true, nil)
+	if hit.Code != 200 || hit.Body.String() != attachmentText || hit.Header().Get("X-Attachment-Media-Id") != "93" {
+		t.Errorf("repeated sticker cache response %d", hit.Code)
+	}
+	for _, m := range []tgbridge.Message{protected, timed, other, unknown, ordinary} {
+		if w := attachmentResponse(t, s.tel, target, m.ID, true, nil); w.Code != 404 {
+			t.Errorf("unmatched or restricted row %d served from cache: %d", m.ID, w.Code)
+		}
+	}
+	const secondID = "0000000000000001"
+	if err := s.editTelAccounts(func([]telAccount) ([]telAccount, error) { return []telAccount{{ID: secondID}}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	second := s.telAccountHub(secondID)
+	second.store().MergeThread(telCacheKey(target), []tgbridge.Message{sticker})
+	if w := attachmentResponse(t, second, target, sticker.ID, true, nil); w.Code != 404 {
+		t.Errorf("cross-account cache hit: %d", w.Code)
+	}
+	files, err := os.ReadDir(attachmentDir(telCachePath(s.tel.dir)))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one cached blob, got %d: %v", len(files), err)
+	}
+	if err := os.WriteFile(filepath.Join(attachmentDir(telCachePath(s.tel.dir)), files[0].Name()), []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	status, err = s.tel.attachmentJobRequest(target, sticker.ID, false, false, nil)
+	if err != nil || status.State != "idle" {
+		t.Errorf("damaged reusable blob reported ready: %+v, %v", status, err)
+	}
+}
+
+func TestTelegramPhotoQualityUsesSeparateCacheEntries(t *testing.T) {
+	s := newTelTestServer(t)
+	request := func(quality, content string, onlyCached bool) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		body := fmt.Sprintf(`{"peer":{"kind":"channel","id":"7"},"msgId":4,"photoQuality":%q,"cachedOnly":%t}`, quality, onlyCached)
+		s.tel.serveAttachment(w, httptest.NewRequest("POST", "/", strings.NewReader(body)), func(_ context.Context, _ tgbridge.Peer, _ int, begin func(*tgbridge.Attachment) (io.Writer, error)) error {
+			if onlyCached {
+				t.Fatal("cache-only path called Telegram")
+			}
+			out, err := begin(&tgbridge.Attachment{Name: "photo.jpg", MIME: "image/jpeg", MediaID: 93, Size: int64(len(content))})
+			if err != nil {
+				return err
+			}
+			_, err = io.WriteString(out, content)
+			return err
+		}, nil)
+		return w
+	}
+	for _, tc := range []struct{ quality, data string }{{"", "small"}, {"x", "larger photo"}} {
+		if w := request(tc.quality, tc.data, false); w.Code != 200 || w.Body.String() != tc.data {
+			t.Errorf("quality %q response %d: %s", tc.quality, w.Code, w.Body)
+		}
+	}
+	s.tel = newTelHub(s, s.dataDir)
+	if w := request("x", "", true); w.Code != 200 || w.Body.String() != "larger photo" {
+		t.Errorf("large cached photo: %d %s", w.Code, w.Body)
+	}
+	if w := request("", "", true); w.Code != 200 || w.Body.String() != "small" {
+		t.Errorf("small cached photo: %d %s", w.Code, w.Body)
+	}
+	if w := request("../x", "", true); w.Code != 400 {
+		t.Errorf("invalid photo quality returned %d", w.Code)
+	}
+	s.tel.store().MergeThread(telCacheKey(attachmentPeer), []tgbridge.Message{{ID: 4, Media: tgbridge.MediaPhoto, MediaID: 94}})
+	for _, quality := range []string{"", "x"} {
+		if w := request(quality, "", true); w.Code != 404 {
+			t.Errorf("old photo at quality %q returned %d", quality, w.Code)
+		}
+	}
+}

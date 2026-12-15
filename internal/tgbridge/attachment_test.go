@@ -57,6 +57,16 @@ func TestAttachmentPolicy(t *testing.T) {
 				t.Fatalf("photo: %+v %v", a, err)
 			}
 			history, _ := messageFrom(msg, nil)
+			if len(history.PhotoQualities) != 3 || history.PhotoQualities[1] != (PhotoQuality{ID: "x", Width: 640, Height: 360, Size: 2000}) {
+				t.Fatalf("available photo qualities: %+v", history.PhotoQualities)
+			}
+			large, err := a.selectPhotoQuality("y")
+			if err != nil || large.Size != 102401 || large.location.(*tg.InputPhotoFileLocation).ThumbSize != "y" || a.Size != 100 {
+				t.Fatalf("selected photo quality: %+v %v", large, err)
+			}
+			if _, err := a.selectPhotoQuality("i"); !errors.Is(err, ErrAttachmentUnavailable) {
+				t.Fatal("selected an embedded preview")
+			}
 			if history.MediaSize != a.Size {
 				t.Fatalf("history size %d", history.MediaSize)
 			}

@@ -1329,14 +1329,17 @@ async function telRefreshStats(key, peer) {
   if (!th.statsAt) th.statsAt = {};
   ids.forEach(function (id) { th.statsAt[id] = now; });
   var byID = {};
-  r.stats.forEach(function (s) { byID[s.id] = s; });
+  r.stats.forEach(function (s) { byID[s.id] = Object.assign(byID[s.id] || {}, s); });
   var changed = false;
   th.msgs.forEach(function (m) {
     var s = byID[m.id];
     if (!s) return;
     // A missing count is Telegram declining to say, not a drop to zero.
     if (s.views && s.views > (m.views || 0)) { m.views = s.views; changed = true; }
-    if (s.reactions && s.reactions.length) { m.reactions = s.reactions; changed = true; }
+    if (Array.isArray(s.reactions) && JSON.stringify(s.reactions) !== JSON.stringify(m.reactions || [])) {
+      m.reactions = s.reactions;
+      changed = true;
+    }
   });
   if (changed) telRender();
 }
@@ -1383,6 +1386,7 @@ function telVisibleMsgIDs() {
 // stops. Bounded by the same ten-second rule, so a reader moving up and down a
 // channel does not turn the link into a counter feed.
 var telStatsScrollTimer = 0;
+
 function telStatsOnScroll() {
   clearTimeout(telStatsScrollTimer);
   telStatsScrollTimer = setTimeout(function () {
@@ -1825,7 +1829,7 @@ async function telThreadFetchNew(background) {
     // Telegram answers with the NEWEST page above the cursor, so when more
     // than a page arrived, the rest sits between the cursor and that page.
     // Walk down to the cursor; bounded, as each page is a round trip.
-    var msgs = [], offset = 0;
+    var msgs = [], offset = 0, live = true;
     var dropped = 0;
     for (var page = 0; page < TEL_NEW_MAX_PAGES; page++) {
       var hq = telHistoryQuery(peer, { limit: TEL_HISTORY_PAGE, minId: was, offsetId: offset });
@@ -1838,6 +1842,7 @@ async function telThreadFetchNew(background) {
       dropped += telDropDeleted(th, r.deleted);
       var got = r.messages || [];
       msgs = got.concat(msgs);
+      if (r.cached) { live = false; break; }
       if (got.length < TEL_HISTORY_PAGE) break;
       var lowest = got.reduce(function (lo, m) { return Math.min(lo, m.id); }, Infinity);
       if (!(lowest > was + 1)) break;
@@ -1846,7 +1851,7 @@ async function telThreadFetchNew(background) {
     // Answered, so "no messages" is now a fact about the thread rather than
     // about how far we have got.
     th.fetched = true;
-    var added = telMergeMessages(th, msgs, true);
+    var added = telMergeMessages(th, msgs, live);
     // Edits reach the backend's cache through its own check for changes,
     // which this poll sets off; reading the cache costs no round trip. Only
     // messages already on screen: the cache also holds older pages.
@@ -1894,7 +1899,7 @@ async function telThreadFetchOlder() {
     if (firstPage && !th.fetched && telPeerKey(telState.peer) === key) telState.jumpToBottom = true;
     th.fetched = true;
     var msgs = r.messages || [];
-    var added = telMergeMessages(th, msgs, true);
+    var added = telMergeMessages(th, msgs, !r.cached);
     // A short answer is the start of the conversation: stop offering "older".
     th.more = msgs.length >= TEL_HISTORY_PAGE && added > 0;
     // Prepended: the next render anchors from the bottom.
@@ -1967,10 +1972,32 @@ function telMergeMessages(th, msgs, live) {
         if (m.expires) old.expires = m.expires;
         th.edited = (th.edited || 0) + 1;
       }
+      if (m.photoQualities && m.mediaId === old.mediaId && (m.editDate || 0) >= (old.editDate || 0) &&
+          (live || !old.photoQualities) && JSON.stringify(m.photoQualities) !== JSON.stringify(old.photoQualities)) {
+        old.photoQualities = m.photoQualities;
+        th.edited = (th.edited || 0) + 1;
+      }
+      if (m.replyQuote && !old.replyQuote && (m.editDate || 0) >= (old.editDate || 0)) {
+        old.replyQuote = m.replyQuote;
+        if (m.replyTo) old.replyTo = m.replyTo;
+        th.edited = (th.edited || 0) + 1;
+      }
+      if (m.replyExternal && !old.replyExternal) {
+        old.replyExternal = true;
+        th.edited = (th.edited || 0) + 1;
+      }
+      if (live && m.views > (old.views || 0)) {
+        old.views = m.views;
+        th.edited = (th.edited || 0) + 1;
+      }
+      if (live && !m.sent && JSON.stringify(m.reactions || []) !== JSON.stringify(old.reactions || [])) {
+        old.reactions = m.reactions || [];
+        th.edited = (th.edited || 0) + 1;
+      }
       // An edit, or Telegram's copy of a message we only knew from our send.
       if (old.sent || replaced || (m.editDate || 0) > (old.editDate || 0)) {
         // Omitted fields on the replacement must not leave the previous attachment visible.
-        ['media', 'mediaId', 'mediaName', 'mediaSize'].forEach(function (field) {
+        ['media', 'mediaId', 'mediaName', 'mediaSize', 'photoQualities'].forEach(function (field) {
           if (!(field in m)) delete old[field];
         });
         var views = old.views, reactions = old.reactions;
@@ -2300,7 +2327,7 @@ async function telSend() {
     telStepAdvance();
     var h = await telCall(telHistoryQuery(peer, { limit: 10, minId: telFetchCursor(th) }));
     if (h) {
-      telMergeMessages(th, h.messages || [], true);
+      telMergeMessages(th, h.messages || [], !h.cached);
       telDropPending(th, pending);
       telTouchPreview(key, th);
     }
@@ -2512,7 +2539,7 @@ async function telStartNewChat() {
     var h = await telCall(telHistoryQuery(r.peer, { limit: TEL_HISTORY_PAGE }));
     telThread(telPeerKey(r.peer)).fetched = true;
     if (h) {
-      telMergeMessages(th, h.messages || [], true);
+      telMergeMessages(th, h.messages || [], !h.cached);
       telTouchPreview(key, th);
     }
     telState.jumpToBottom = true;
@@ -3889,7 +3916,7 @@ async function telOpenByUsername(user, msgId) {
     var h = await telCall(telHistoryQuery(r.peer, { limit: TEL_HISTORY_PAGE }));
     th.fetched = true;
     if (h) {
-      telMergeMessages(th, h.messages || [], true);
+      telMergeMessages(th, h.messages || [], !h.cached);
       telTouchPreview(key, th);
     }
     if (msgId) telState.jumpTo = msgId;
@@ -3975,22 +4002,20 @@ window.telOpenDirect = telOpenDirect;
 // among the messages already loaded, and failing both the strip still says
 // "this is a reply" rather than silently dropping the fact.
 function telReplyHTML(m, th) {
-  if (!m.replyTo) return '';
+  if (!m.replyTo && !m.replyQuote) return '';
   var text = m.replyQuote || '';
   var who = '';
-  if (!text && th) {
-    for (var i = 0; i < th.msgs.length; i++) {
-      if (th.msgs[i].id === m.replyTo) {
-        text = th.msgs[i].text || telMediaLabel(th.msgs[i]);
-        who = th.msgs[i].from || '';
-        break;
-      }
+  if (!text && th && !m.replyExternal && !(th.deleted && th.deleted.has(m.replyTo))) {
+    var target = th.msgs.find(function (item) { return item.id === m.replyTo; });
+    if (target) {
+      text = target.text || telMediaLabel(target);
+      who = target.from || '';
     }
   }
   var body = text ? telFlag(telEsc(telSafeText(text))) : telEsc(telT('tel_reply_to'));
-  // Clickable: a quote you cannot follow is half a reply.
-  return '<span class="tel-reply" role="button" tabindex="0" dir="auto"' +
-    ' onclick="event.stopPropagation();telJumpToMsg(' + (m.replyTo | 0) + ')"' +
+  var jump = m.replyTo && !m.replyExternal ? ' role="button" tabindex="0"' +
+    ' onclick="event.stopPropagation();telJumpToMsg(' + (m.replyTo | 0) + ')"' : '';
+  return '<span class="tel-reply" dir="auto"' + jump +
     ' title="' + telAttrQ(telT('tel_reply_to')) + '">' +
     (who ? '<span class="tel-reply-who">' + telEsc(telSafeText(who)) + '</span>' : '') +
     '<span class="tel-reply-text">' + body + '</span></span>';
@@ -4072,7 +4097,7 @@ async function telReact(msgID, emoji) {
     telRender();
     return;
   }
-  m.reactions = r.reactions || [];
+  if (Array.isArray(r.reactions)) m.reactions = r.reactions;
   telRender();
 }
 window.telReact = telReact;
@@ -4173,6 +4198,17 @@ function telSyncAttachments(pane) {
     if (telAttachments.has(id) || !telCanGetAttachment(telState.peer, m)) return;
     var entry = { id: id, peer: telPeerKey(telState.peer), account: telPageAccount,
       media: m.media, mediaId: m.mediaId, editDate: m.editDate, size: m.mediaSize, filename: m.mediaName, phase: 'checking' };
+    var remembered = telThread(entry.peer).photoQuality;
+    var choice = remembered && remembered.get(entry.id);
+    var quality = choice && choice.mediaId === m.mediaId &&
+      telPhotoQualities(m).find(function (q) { return q.id === choice.quality; });
+    entry.explicitPhotoQuality = !!quality;
+    entry.restorePhoto = m.media === 'photo' && !!m.mediaId && !quality;
+    quality = quality || telDefaultPhotoQuality(entry, m);
+    if (quality) {
+      entry.quality = telPhotoQualityKey(m, quality);
+      entry.requestSize = quality.size;
+    }
     telAttachments.set(id, entry);
     // A long history should not open a connection per bubble at once.
     telRestoreQueue = telRestoreQueue.then(function () {
@@ -4198,7 +4234,9 @@ function telAttachmentHTML(m, peer) {
       (content || icon(glyph)) + '</button>';
   }
   var name = telEsc(telSafeText((entry && entry.name) || m.mediaName || telT('tel_media_' + m.media)));
-  var detail = m.mediaSize ? telEsc(telFmtBytes(m.mediaSize)) : '';
+  var quality = entry && (phase === 'idle' ? telDefaultPhotoQuality(entry, m) : telCurrentPhotoQuality(entry, m));
+  var size = quality ? quality.size : (entry && entry.requestSize || m.mediaSize);
+  var detail = size ? telEsc(telFmtBytes(size)) : '';
   var actions;
   var bar = '';
   var videoBox = /^(video|videonote)$/.test(m.media);
@@ -4241,6 +4279,10 @@ function telAttachmentHTML(m, peer) {
   } else {
     actions = button('download', 'download', 'download', image ? 'media-action' : 'media-file-btn',
       image ? icon('download') + '<span class="media-meta">' + [name, detail].filter(Boolean).join(' · ') + '</span>' : '');
+    if (!entry.mutating && /^(idle|paused)$/.test(phase) && telPhotoQualities(m).length > 1) {
+      actions = '<div class="tel-photo-actions">' + actions +
+        button('quality', 'tel_photo_quality', 'settings', 'media-action tel-photo-quality') + '</div>';
+    }
   }
   if (m.media === 'sticker' && phase !== 'ready') {
     var emoji = m.mediaName && m.mediaName.length <= 24 ? telEsc(telSafeText(m.mediaName)) : icon('heart');
@@ -4320,23 +4362,142 @@ function telPaintAttachment(entry) {
   telPaintProgress();
 }
 
+function telPhotoQualities(m) {
+  if (!m || m.media !== 'photo' || !Array.isArray(m.photoQualities)) return [];
+  return m.photoQualities.filter(function (q) {
+    return q && /^[a-z]$/.test(q.id) && Number.isSafeInteger(q.size) && q.size > 0;
+  });
+}
+
+function telPhotoQualityKey(m, quality) {
+  // The smallest variant shares the legacy cache key.
+  var first = telPhotoQualities(m)[0];
+  return first && first.id === quality.id ? '' : quality.id;
+}
+
+function telPhotoDimensions(q) {
+  return q.width > 0 && q.height > 0 ? (Number(q.width) + ' × ' + Number(q.height)) : '';
+}
+
+var telPhotoPreference = null;
+var telPhotoPreferenceWrites = Promise.resolve();
+
+function telDefaultPhotoQuality(entry, m) {
+  var options = telPhotoQualities(m);
+  if (!options.length) return null;
+  if (entry.explicitPhotoQuality) return telCurrentPhotoQuality(entry, m) || options[0];
+  var preferred = telPhotoPreference || (telState.info && telState.info.photoQuality);
+  if (!preferred) return options[0];
+  var same = options.find(function (q) { return q.id === preferred.id; });
+  if (same) return same;
+  if (!Number.isFinite(preferred.edge) || preferred.edge <= 0) return options[0];
+  return options.reduce(function (best, q) {
+    var edge = Math.max(q.width, q.height);
+    return edge > 0 && Math.abs(edge - preferred.edge) < Math.abs(Math.max(best.width, best.height) - preferred.edge) ? q : best;
+  });
+}
+
+function telCurrentPhotoQuality(entry, m) {
+  var options = telPhotoQualities(m);
+  return entry.quality ? options.find(function (q) { return q.id === entry.quality; }) : options[0];
+}
+
+function telPhotoQualityMenu(id, host) {
+  var entry = telAttachments.get(id);
+  var m = telFindMsg(id);
+  var qualities = telPhotoQualities(m);
+  if (!entry || !telAttachmentActive(entry) || entry.mutating ||
+      !/^(idle|paused|ready)$/.test(entry.phase) || qualities.length < 2) return;
+  var current = entry.phase === 'idle' ? telDefaultPhotoQuality(entry, m) : telCurrentPhotoQuality(entry, m);
+  telSheet('<div class="tel-sheet-head">' + telEsc(telT('tel_photo_quality')) + '</div>' + qualities.map(function (q, i) {
+    var dimensions = telPhotoDimensions(q);
+    var selected = current && q.id === current.id;
+    return '<button type="button" class="tel-sheet-item tel-quality-choice' + (selected ? ' tel-sheet-on' : '') +
+      '" aria-pressed="' + !!selected + '" onclick="telChoosePhotoQuality(' + id + ',' + i + ')">' +
+      icon(selected ? 'success' : 'download') + '<span class="tel-quality-measurements">' +
+      (dimensions ? '<bdi>' + telEsc(dimensions) + '</bdi> · ' : '') +
+      '<bdi>' + telEsc(telFmtBytes(q.size)) + '</bdi></span></button>';
+  }).join(''), host);
+}
+
+function telPreparePhotoDownload(entry, m, quality) {
+  var chosen = telPhotoQualityKey(m, quality);
+  if ((entry.quality || '') === chosen) return entry;
+  telDropAttachment(entry.id);
+  var next = { id: entry.id, peer: entry.peer, account: entry.account, media: entry.media,
+    mediaId: entry.mediaId, editDate: entry.editDate, size: entry.size, filename: entry.filename,
+    phase: 'idle', quality: chosen, requestSize: quality.size, explicitPhotoQuality: entry.explicitPhotoQuality };
+  telAttachments.set(next.id, next);
+  return next;
+}
+
+function telChoosePhotoQuality(id, i) {
+  var entry = telAttachments.get(id);
+  var m = telFindMsg(id);
+  var quality = telPhotoQualities(m)[i];
+  if (!quality || !entry || !telAttachmentActive(entry) || entry.mutating ||
+      !/^(idle|paused|ready)$/.test(entry.phase)) return;
+  telPhotoPreference = { id: quality.id, edge: Math.max(quality.width, quality.height) };
+  var thread = telThread(entry.peer);
+  thread.photoQuality = thread.photoQuality || new Map();
+  thread.photoQuality.set(id, { mediaId: m.mediaId, quality: quality.id });
+  var body = Object.assign({}, telPhotoPreference, { peer: telState.peer, msgId: id,
+    mediaId: m.mediaId, photoQuality: telPhotoQualityKey(m, quality) });
+  telPhotoPreferenceWrites = telPhotoPreferenceWrites.then(async function () {
+    try {
+      var r = await telFetch('/api/tel/photo-quality', Object.assign(telPost(body), { keepalive: true }), true);
+      if (!r.ok) showToast(telT('tel_err_generic'));
+    } catch (e) { showToast(telT('tel_err_generic')); }
+  });
+  telCloseSheet();
+  var previous = entry;
+  entry = telPreparePhotoDownload(entry, m, quality);
+  entry.explicitPhotoQuality = true;
+  entry.restorePhoto = false;
+  if (entry !== previous) entry.phase = 'checking';
+  telRender();
+  if (entry !== previous) return telAttachmentRequest(entry, 'statusOnly');
+}
+
+function telStartAttachmentDownload(entry) {
+  telAbortStats();
+  telAboutAbort();
+  telAdAbort();
+  return telAttachmentRequest(entry, 'background');
+}
+
+function telOpenAttachmentImage(entry) {
+  var lightbox = showImageLightbox(entry.url, entry.name);
+  var m = telFindMsg(entry.id);
+  if (telPhotoQualities(m).length < 2) return;
+  var control = document.createElement('button');
+  control.type = 'button';
+  control.className = 'media-lightbox-speed tel-lightbox-quality';
+  control.setAttribute('aria-label', telT('tel_photo_quality'));
+  control.textContent = telPhotoDimensions(telCurrentPhotoQuality(entry, m) || {}) || telT('tel_photo_quality');
+  control.onclick = function () { telPhotoQualityMenu(entry.id, lightbox); };
+  lightbox.appendChild(control);
+}
+
 function telAttachmentAction(id, action) {
   var entry = telAttachments.get(id);
   if (!entry || !telAttachmentActive(entry) || entry.mutating) return;
-  if (action === 'cancel') {
+  if (action === 'quality') {
+    telPhotoQualityMenu(id);
+  } else if (action === 'cancel') {
     telAttachmentRequest(entry, 'cancel');
   } else if (action === 'download' && entry.phase === 'cacheError') {
     telAttachmentRequest(entry, 'statusOnly');
   } else if (action === 'download' && (entry.phase === 'idle' || entry.phase === 'paused')) {
-    telAbortStats();
-    telAboutAbort();
-    telAdAbort();
-    telAttachmentRequest(entry, 'background');
+    var m = telFindMsg(id);
+    var quality = entry.phase === 'paused' ? telCurrentPhotoQuality(entry, m) : telDefaultPhotoQuality(entry, m);
+    if (quality) entry = telPreparePhotoDownload(entry, m, quality);
+    telStartAttachmentDownload(entry);
   } else if (entry.phase === 'ready') {
     if (action === 'open' && entry.url) {
       var kind = telAttachmentPreviewKind(entry);
       if (kind === 'image') {
-        showImageLightbox(entry.url, entry.name);
+        telOpenAttachmentImage(entry);
       } else if (entry.media === 'file' && telCanOpenDocument(entry)) {
         openMediaDocument(entry, entry.name);
       } else if (kind === 'audio') {
@@ -4416,6 +4577,8 @@ async function telAttachmentRequest(entry, mode) {
   var ctl = entry.controller = new AbortController();
   function active() { return !ctl.signal.aborted && telAttachmentActive(entry); }
   var body = {peer: telState.peer, msgId: entry.id};
+  var restorePhoto = mode === 'statusOnly' && entry.restorePhoto;
+  if (entry.quality) body.photoQuality = entry.quality;
   var previousPhase = entry.phase, previousStage = entry.stage, previousReceived = entry.received, previousTotal = entry.total;
   entry.mutating = mode !== 'statusOnly';
   if (mode === 'cancel') {
@@ -4427,12 +4590,17 @@ async function telAttachmentRequest(entry, mode) {
     entry.stage = 'preparing';
     entry.phase = 'loading';
     entry.received = entry.received || 0;
-    entry.total = entry.total || entry.size || 0;
+    entry.total = entry.total || entry.requestSize || entry.size || 0;
   }
   if (entry.mutating) telPaintAttachment(entry);
   var poll = false;
   try {
-    var opts = telPost(Object.assign({}, body, { [mode]: true }));
+    var statusRequest = Object.assign({}, body, { [mode]: true });
+    if (restorePhoto) {
+      statusRequest.restorePhoto = true;
+      statusRequest.mediaId = entry.mediaId;
+    }
+    var opts = telPost(statusRequest);
     // Navigation detaches observation. Let a user's mutation reach the server.
     if (entry.mutating) opts.keepalive = true;
     // Keep mutations alive across navigation but reconcile a lost HTTP
@@ -4447,23 +4615,38 @@ async function telAttachmentRequest(entry, mode) {
     if (!response.ok) throw new Error('http ' + response.status);
     var job = await response.json();
     if (!active()) return;
+    if (restorePhoto && typeof job.photoQuality === 'string') {
+      entry.quality = body.photoQuality = job.photoQuality;
+      entry.explicitPhotoQuality = !!job.explicitPhotoQuality;
+      var selected = telCurrentPhotoQuality(entry, telFindMsg(entry.id));
+      entry.requestSize = selected ? selected.size : job.total;
+    }
     if (entry.awaitingStart && job.state === 'idle') showToast(telT('media_failed'));
     entry.awaitingStart = false;
     clearTimeout(limit);
     entry.stage = job.stage;
     entry.received = job.received || 0;
-    entry.total = job.total || entry.size || 0;
+    entry.total = job.total || entry.requestSize || entry.size || 0;
     if (job.state === 'ready') {
-      entry.phase = 'loading';
-      telPaintAttachment(entry);
+      if (entry.phase !== 'checking') {
+        entry.phase = 'loading';
+        telPaintAttachment(entry);
+      }
       response = await telReadCachedAttachment(entry, body, ctl.signal);
       if (!active()) return;
+      if (response.status === 404 && restorePhoto && !entry.explicitPhotoQuality && !entry.restoreRetried) {
+        entry.restoreRetried = true;
+        poll = true;
+        entry.phase = 'checking';
+        return;
+      }
       if (!response.ok) throw new Error('http ' + response.status);
     } else {
       entry.phase = job.state;
       poll = job.state === 'loading' || job.state === 'retrying';
       if (!poll) entry.prefix = null;
     }
+    entry.restorePhoto = false;
   } catch (err) {
     if (!active()) return;
     poll = (timeout && timeout.signal.aborted) || err instanceof TypeError || (response && response.status >= 500);
@@ -4963,6 +5146,10 @@ function telMsgMenu(id) {
   var open = !telProtected(peer, m);
   if (m.text && open) items += telSheetItem('copy', telT('copy'), 'telCopyMsg(' + (id | 0) + ')');
   var attachment = telAttachments.get(id);
+  if (attachment && attachment.phase === 'ready' && !attachment.mutating &&
+      telAttachmentMatches(attachment, peer, m) && telPhotoQualities(m).length > 1) {
+    items += telSheetItem('download', telT('tel_photo_quality'), 'telPhotoQualityMenu(' + id + ')');
+  }
   if (attachment && attachment.phase === 'ready' && telAttachmentMatches(attachment, peer, m)) {
     items += telSheetItem('share', telT('media_share'), "telCloseSheet();telAttachmentAction(" + (id | 0) + ",'share')");
     items += telSheetItem('save', telT('media_save'), "telCloseSheet();telAttachmentAction(" + (id | 0) + ",'save')");
@@ -5422,9 +5609,10 @@ function telCloseSheet() {
 }
 window.telCloseSheet = telCloseSheet;
 
-function telSheet(itemsHTML) {
+function telSheet(itemsHTML, host) {
   telCloseSheet();
-  var host = document.getElementById('telModal');
+  var insideLightbox = !!host;
+  host = host || document.getElementById('telModal');
   if (!host) return;
   var wrap = document.createElement('div');
   wrap.className = 'tel-sheet-overlay';
@@ -5435,6 +5623,16 @@ function telSheet(itemsHTML) {
     telEsc(telT('tel_cancel')) + '</button></div>';
   host.appendChild(wrap);
   hydrateIcons(wrap);
+  if (insideLightbox) {
+    wrap.tabIndex = -1;
+    wrap.focus();
+    wrap.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      telCloseSheet();
+      host.querySelector('.tel-lightbox-quality').focus();
+    });
+  }
 }
 
 function telSheetItem(iconName, label, onclick) {

@@ -96,6 +96,11 @@ func (s *Server) handleTelInfo(w http.ResponseWriter, r *http.Request) {
 	resp["totalCells"] = h.totalCells.Load()
 	resp["downLeft"] = h.downLeft.Load()
 	resp["fileTransfer"] = h.fileTransfers.Load() > 0
+	if h.accountID != "" {
+		if account, ok := s.findTelAccount(h.accountID); ok {
+			resp["photoQuality"] = account.PhotoQuality
+		}
+	}
 	if lastErr != "" {
 		resp["error"] = lastErr
 		resp["reason"] = lastErrKey
@@ -104,6 +109,9 @@ func (s *Server) handleTelInfo(w http.ResponseWriter, r *http.Request) {
 	// bit — no probing, so opening the tab costs nothing.
 	var servers []map[string]any
 	if pl, err := s.loadProfiles(); err == nil {
+		if h.accountID == "" {
+			resp["photoQuality"] = pl.TelPhotoQuality
+		}
 		for _, p := range pl.Profiles {
 			if strings.TrimSpace(p.Config.ServerKey) == "" {
 				continue

@@ -133,6 +133,26 @@ const target = (matches) => ({ closest: (sel) => (matches && sel.split(', ').som
 
 // --- the strip and the plumbing ----------------------------------------------------
 {
+  const render = new Function('telFlag', 'telEsc', 'telSafeText', 'telT', 'telAttrQ', 'telMediaLabel',
+    fn('telReplyHTML') + '; return telReplyHTML;')(
+    (x) => x, (x) => x.replace(/</g, '&lt;'), (x) => x, (k) => k, (x) => x, () => '[media]');
+  const quote = {replyQuote: '<old post snippet>'};
+  const thread = {msgs: [{id: 99, text: 'Recent message'}]};
+  eq('a quote with an unloaded original uses the supplied snippet',
+    render({...quote, replyTo: 4}, thread).includes('&lt;old post snippet>'), true);
+  const withoutTarget = render(quote, thread);
+  eq('a quote without a reply id is still visible', withoutTarget.includes('&lt;old post snippet>'), true);
+  eq('a quote without a reply id offers no jump', withoutTarget.includes('telJumpToMsg'), false);
+  eq('an unloaded target without a snippet shows the reply label',
+    render({replyTo: 4}, thread).includes('tel_reply_to'), true);
+  eq('an already loaded target supplies the preview', render({replyTo: 99}, thread).includes('Recent message'), true);
+  eq('an external reply never shows a same-id local preview',
+    render({replyTo: 99, replyExternal: true}, thread).includes('Recent message'), false);
+  thread.deleted = new Set([99]);
+  eq('a deleted target cannot supply a preview',
+    render({replyTo: 99}, thread).includes('Recent message'), false);
+}
+{
   const bar = new Function('telEsc', 'telSafeText', 'telT', 'telAttrQ', 'icon', 'TEL_KEEP_FOCUS',
     fn('telReplyBarHTML') + '; return telReplyBarHTML;')((x) => String(x).replace(/</g, '&lt;'), (x) => x,
     (k) => '[' + k + ']', (x) => x, () => '', '');

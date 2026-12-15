@@ -50,12 +50,13 @@ type telThreadEntry struct {
 }
 
 type telCacheData struct {
-	Partials    map[string]telAttachmentEntry `json:"partials,omitempty"`
-	Attachments map[string]telAttachmentEntry `json:"attachments,omitempty"`
-	Identity    telIdentity                   `json:"identity,omitzero"`
-	Version     int                           `json:"version"`
-	Dialogs     []tgbridge.Dialog             `json:"dialogs,omitempty"`
-	Threads     map[string]telThreadEntry     `json:"threads,omitempty"`
+	PhotoChoices []telPhotoChoice              `json:"photoChoices,omitempty"`
+	Partials     map[string]telAttachmentEntry `json:"partials,omitempty"`
+	Attachments  map[string]telAttachmentEntry `json:"attachments,omitempty"`
+	Identity     telIdentity                   `json:"identity,omitzero"`
+	Version      int                           `json:"version"`
+	Dialogs      []tgbridge.Dialog             `json:"dialogs,omitempty"`
+	Threads      map[string]telThreadEntry     `json:"threads,omitempty"`
 	// DialogsComplete records that Telegram itself said there is no page
 	// after the last one we fetched. It is the ONLY reliable end marker:
 	// DialogTotal counts every dialog the account has, including rows this
@@ -625,7 +626,7 @@ func (c *telCache) ApplyStats(key string, stats []tgbridge.MessageStats) int {
 			t.Msgs[i].Views = s.Views
 			changed++
 		}
-		if len(s.Reactions) > 0 && !sameReactions(t.Msgs[i].Reactions, s.Reactions) {
+		if s.Reactions != nil && !sameReactions(t.Msgs[i].Reactions, s.Reactions) {
 			t.Msgs[i].Reactions = s.Reactions
 			changed++
 		}
@@ -683,6 +684,7 @@ func (c *telCache) export() ([]byte, error) {
 	data := c.data
 	data.Attachments = nil
 	data.Partials = nil
+	data.PhotoChoices = nil
 	return json.Marshal(data)
 }
 
@@ -705,6 +707,7 @@ func (c *telCache) importFrom(plain []byte) {
 	c.invalidateAttachmentsLocked(func(*telAttachmentEntry) bool { return true })
 	data.Attachments = nil
 	data.Partials = nil
+	data.PhotoChoices = nil
 	c.data = data
 	// Pick the eviction clock back up past the restored threads, exactly as
 	// loading from disk does. Without it the counter restarts at zero while

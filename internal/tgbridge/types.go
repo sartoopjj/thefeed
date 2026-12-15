@@ -108,19 +108,21 @@ type Message struct {
 	From string `json:"from,omitempty"`
 	// Media describes the attachment before an on-demand download. MediaName
 	// is a file name or a sticker's emoji.
-	Media       string `json:"media,omitempty"`
-	MediaName   string `json:"mediaName,omitempty"`
-	MediaSize   int64  `json:"mediaSize,omitempty"`
-	MediaWidth  int    `json:"mediaWidth,omitempty"`
-	MediaHeight int    `json:"mediaHeight,omitempty"`
-	MediaID     int64  `json:"mediaId,string,omitempty"`
+	Media          string         `json:"media,omitempty"`
+	MediaName      string         `json:"mediaName,omitempty"`
+	MediaSize      int64          `json:"mediaSize,omitempty"`
+	PhotoQualities []PhotoQuality `json:"photoQualities,omitempty"`
+	MediaWidth     int            `json:"mediaWidth,omitempty"`
+	MediaHeight    int            `json:"mediaHeight,omitempty"`
+	MediaID        int64          `json:"mediaId,string,omitempty"`
 	// Buttons are a bot's inline keyboard, listed but not pressed.
 	Buttons []Button `json:"buttons,omitempty"`
 	// ReplyTo is the message this one answers, and ReplyQuote the part of it
 	// the sender quoted. Both ride along with the message already, so showing
 	// a reply costs nothing extra.
-	ReplyTo    int    `json:"replyTo,omitempty"`
-	ReplyQuote string `json:"replyQuote,omitempty"`
+	ReplyTo       int    `json:"replyTo,omitempty"`
+	ReplyQuote    string `json:"replyQuote,omitempty"`
+	ReplyExternal bool   `json:"replyExternal,omitempty"`
 	// Views and Reactions are what a channel post carries besides its text.
 	// Shaped like the Mirror's (telemirror.Reaction) so the two sections show
 	// the same thing the same way.
@@ -550,6 +552,9 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 		if photo, ok := media.(*tg.MessageMediaPhoto); ok {
 			if p, ok := photo.Photo.(*tg.Photo); ok {
 				out.MediaWidth, out.MediaHeight = photoDimensions(p)
+				if messageFile(msg) != nil {
+					out.PhotoQualities = photoQualities(p)
+				}
 			}
 		}
 		// Reuse dimensions already present in history, including before download.
@@ -588,6 +593,9 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 		if hdr, ok := h.(*tg.MessageReplyHeader); ok {
 			out.ReplyTo, _ = hdr.GetReplyToMsgID()
 			out.ReplyQuote, _ = hdr.GetQuoteText()
+			if target, has := hdr.GetReplyToPeerID(); has {
+				out.ReplyExternal = peerKey(target) != peerKey(msg.PeerID)
+			}
 		}
 	}
 	if from, ok := msg.GetFromID(); ok {
@@ -630,9 +638,6 @@ func reactionCounts(rs tg.MessageReactions) []Reaction {
 		}
 		_, chosen := r.GetChosenOrder()
 		out = append(out, Reaction{Emoji: emoji, Count: r.Count, Chosen: chosen})
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	return out
 }

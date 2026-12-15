@@ -22,7 +22,7 @@ func TestParseDefaultProfileResolvers(t *testing.T) {
 	}
 }
 
-// TestHandleProfileDefaults checks the endpoint returns both built-in
+// TestHandleProfileDefaults checks the endpoint returns the built-in
 // profiles plus the shared resolver preset, and rejects non-GET.
 func TestHandleProfileDefaults(t *testing.T) {
 	s := newTestServerWithProfiles(t, nil)
@@ -42,13 +42,20 @@ func TestHandleProfileDefaults(t *testing.T) {
 	if len(resp.Profiles) != len(defaultProfiles) {
 		t.Fatalf("profiles = %d, want %d", len(resp.Profiles), len(defaultProfiles))
 	}
+	var hasTelegramProxy bool
 	for _, p := range resp.Profiles {
+		if p.Domain == "tlg.feedprx.space" {
+			hasTelegramProxy = true
+		}
 		if p.Nickname == "" || p.Domain == "" || p.Key == "" {
 			t.Errorf("incomplete profile: %+v", p)
 		}
 		if p.ServerKey == "" {
 			t.Errorf("profile %q missing server key", p.Nickname)
 		}
+	}
+	if !hasTelegramProxy {
+		t.Error("missing Telegram proxy preset")
 	}
 	if len(resp.Resolvers) != len(parseDefaultProfileResolvers()) {
 		t.Errorf("resolvers = %d, want %d", len(resp.Resolvers), len(parseDefaultProfileResolvers()))

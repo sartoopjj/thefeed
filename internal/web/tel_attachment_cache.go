@@ -26,19 +26,20 @@ import (
 // and a fresh random key for each blob. No file is visible through the API
 // until its complete digest is in that index.
 type telAttachmentEntry struct {
-	PeerKey   string
-	ChannelID int64 // zero for account-wide box deletions
-	MsgID     int
-	Info      tgbridge.Attachment
-	File      string
-	Key       [32]byte
-	Digest    []byte
-	Framed    bool `json:",omitempty"`
-	received  int64
-	measured  bool
-	invalid   bool
-	revoked   bool // cursor gap; keep reservation until its writer closes
-	onRevoke  context.CancelFunc
+	PeerKey      string
+	ChannelID    int64 // zero for account-wide box deletions
+	MsgID        int
+	PhotoQuality string `json:",omitempty"`
+	Info         tgbridge.Attachment
+	File         string
+	Key          [32]byte
+	Digest       []byte
+	Framed       bool `json:",omitempty"`
+	received     int64
+	measured     bool
+	invalid      bool
+	revoked      bool // cursor gap; keep reservation until its writer closes
+	onRevoke     context.CancelFunc
 }
 
 func attachmentDir(cachePath string) string {
@@ -58,7 +59,11 @@ func attachmentNamespace(key string, channelID int64) string {
 }
 
 func (e *telAttachmentEntry) indexKey() string {
-	return fmt.Sprintf("%s/%d", attachmentNamespace(e.PeerKey, e.ChannelID), e.MsgID)
+	key := fmt.Sprintf("%s/%d", attachmentNamespace(e.PeerKey, e.ChannelID), e.MsgID)
+	if e.PhotoQuality != "" {
+		key += "/" + e.PhotoQuality
+	}
+	return key
 }
 
 // Without a group entity we cannot distinguish a basic group from a supergroup.
@@ -83,7 +88,16 @@ func (e *telAttachmentEntry) matches(m tgbridge.Message) bool {
 	if m.Protected || m.Timed || m.Expires != 0 || m.Media == "" {
 		return false
 	}
-	if m.MediaSize > 0 && m.MediaSize != e.Info.Size {
+	if e.PhotoQuality != "" {
+		if m.Media != tgbridge.MediaPhoto {
+			return false
+		}
+		if len(m.PhotoQualities) > 0 && !slices.ContainsFunc(m.PhotoQualities, func(q tgbridge.PhotoQuality) bool {
+			return q.ID == e.PhotoQuality && q.Size == e.Info.Size
+		}) {
+			return false
+		}
+	} else if m.MediaSize > 0 && m.MediaSize != e.Info.Size {
 		return false
 	}
 	return m.EditDate == e.Info.EditDate && (m.MediaID == 0 || m.MediaID == e.Info.MediaID)
@@ -170,17 +184,24 @@ func (c *telCache) checkAttachmentMessageLocked(key string, m tgbridge.Message) 
 		return
 	}
 	for _, namespace := range c.attachmentNamespacesLocked(key) {
-		k := fmt.Sprintf("%s/%d", namespace, m.ID)
-		if entry, ok := c.data.Attachments[k]; ok && (m.MediaID == 0 || !entry.matches(m)) {
-			delete(c.data.Attachments, k)
-			_ = os.Remove(filepath.Join(attachmentDir(c.path), entry.File))
+		key := fmt.Sprintf("%s/%d", namespace, m.ID)
+		c.checkAttachmentEntryLocked(key, m)
+		for _, quality := range tgbridge.PhotoQualityIDs {
+			c.checkAttachmentEntryLocked(key+"/"+string(quality), m)
 		}
-		if part, ok := c.data.Partials[k]; ok && (m.MediaID == 0 || !part.matches(m)) {
-			c.removePartialLocked(k)
-		}
-		if e := c.pendingAttachments[k]; e != nil && (m.MediaID == 0 || m.Protected || m.Timed || m.Expires != 0 || m.Media == "" || (e.Info.MediaID != 0 && !e.matches(m))) {
-			c.revokeAttachmentLocked(k)
-		}
+	}
+}
+
+func (c *telCache) checkAttachmentEntryLocked(k string, m tgbridge.Message) {
+	if entry, ok := c.data.Attachments[k]; ok && (m.MediaID == 0 || !entry.matches(m)) {
+		delete(c.data.Attachments, k)
+		_ = os.Remove(filepath.Join(attachmentDir(c.path), entry.File))
+	}
+	if part, ok := c.data.Partials[k]; ok && (m.MediaID == 0 || !part.matches(m)) {
+		c.removePartialLocked(k)
+	}
+	if e := c.pendingAttachments[k]; e != nil && (m.MediaID == 0 || m.Protected || m.Timed || m.Expires != 0 || m.Media == "" || (e.Info.MediaID != 0 && !e.matches(m))) {
+		c.revokeAttachmentLocked(k)
 	}
 }
 
@@ -264,11 +285,80 @@ func (e *telAttachmentEntry) open(dir string) *telAttachmentReader {
 
 var errAttachmentPending = errors.New("attachment download in progress")
 
-func (c *telCache) attachmentRequest(p tgbridge.Peer, id int, local bool) (*telAttachmentEntry, *telAttachmentReader, error) {
+// reusableStickerLocked requires a known, unrestricted message in this account.
+func (c *telCache) reusableStickerLocked(e *telAttachmentEntry) (tgbridge.Message, bool) {
+	peer, _ := c.peerLocked(e.PeerKey)
+	thread := c.data.Threads[e.PeerKey]
+	deleted := c.data.BoxDeleted
+	if e.ChannelID != 0 {
+		deleted = thread.Deleted
+	}
+	if peer.Protected || slices.Contains(deleted, e.MsgID) {
+		return tgbridge.Message{}, false
+	}
+	for _, m := range thread.Msgs {
+		if m.ID == e.MsgID && m.Media == tgbridge.MediaSticker && m.MediaID != 0 &&
+			!m.Protected && !m.Timed && m.Expires == 0 {
+			return m, true
+		}
+	}
+	return tgbridge.Message{}, false
+}
+
+// Reuse the original encrypted blob without adding a second index entry.
+// Deletion, cache limits and sign-out can still remove it in the usual way.
+func (c *telCache) openSharedStickerLocked(e *telAttachmentEntry) *telAttachmentReader {
+	if e.PhotoQuality != "" {
+		return nil
+	}
+	target, ok := c.reusableStickerLocked(e)
+	if !ok {
+		return nil
+	}
+	for key, source := range c.data.Attachments {
+		if source.invalid || source.Info.MediaID != target.MediaID ||
+			(target.MediaSize > 0 && target.MediaSize != source.Info.Size) {
+			continue
+		}
+		msg, ok := c.reusableStickerLocked(&source)
+		if !ok || !source.matches(msg) {
+			continue
+		}
+		c.mu.Unlock()
+		reader := source.open(attachmentDir(c.path))
+		c.mu.Lock()
+		now := c.data.Attachments[key]
+		current, allowed := c.reusableStickerLocked(e)
+		sourceMsg, sourceAllowed := c.reusableStickerLocked(&now)
+		if reader != nil {
+			if now.File == source.File && !now.invalid && allowed && current.MediaID == target.MediaID &&
+				current.MediaSize == target.MediaSize && sourceAllowed && now.matches(sourceMsg) {
+				return reader
+			}
+			reader.Close()
+		} else if now.File == source.File {
+			now.invalid = true
+			c.data.Attachments[key] = now
+		}
+		// The index may have changed while unlocked. Do not resume its iterator.
+		return nil
+	}
+	return nil
+}
+
+func newTelAttachmentEntry(p tgbridge.Peer, id int, quality []string) *telAttachmentEntry {
 	e := &telAttachmentEntry{PeerKey: telCacheKey(p), MsgID: id}
 	if p.ChannelBased() {
 		e.ChannelID = p.ID
 	}
+	if len(quality) > 0 {
+		e.PhotoQuality = quality[0]
+	}
+	return e
+}
+
+func (c *telCache) attachmentRequest(p tgbridge.Peer, id int, local bool, quality ...string) (*telAttachmentEntry, *telAttachmentReader, error) {
+	e := newTelAttachmentEntry(p, id, quality)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	k := e.indexKey()
@@ -313,6 +403,9 @@ func (c *telCache) attachmentRequest(p tgbridge.Peer, id int, local bool) (*telA
 		// A transient read error is a miss. Keep the previous file until a
 		// replacement has actually downloaded and its index has been saved.
 		break
+	}
+	if reader := c.openSharedStickerLocked(e); reader != nil {
+		return nil, reader, nil
 	}
 	if local || c.tc == nil || c.tc.locked {
 		return nil, nil, nil
@@ -746,11 +839,8 @@ func (c *telCache) checkpointAttachment(e *telAttachmentEntry, w *attachmentWrit
 	return nil
 }
 
-func (c *telCache) attachmentProgress(p tgbridge.Peer, id int) (int64, int64, bool) {
-	e := telAttachmentEntry{PeerKey: telCacheKey(p), MsgID: id}
-	if p.ChannelBased() {
-		e.ChannelID = p.ID
-	}
+func (c *telCache) attachmentProgress(p tgbridge.Peer, id int, quality ...string) (int64, int64, bool) {
+	e := newTelAttachmentEntry(p, id, quality)
 	k := e.indexKey()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -760,6 +850,10 @@ func (c *telCache) attachmentProgress(p tgbridge.Peer, id int) (int64, int64, bo
 	}
 	if complete, ok := c.data.Attachments[k]; ok && !complete.invalid {
 		return complete.Info.Size, complete.Info.Size, true
+	}
+	if reader := c.openSharedStickerLocked(e); reader != nil {
+		reader.Close()
+		return reader.info.Size, reader.info.Size, true
 	}
 	part, ok := c.data.Partials[k]
 	if !ok {

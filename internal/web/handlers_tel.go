@@ -138,6 +138,7 @@ type telHub struct {
 	// same key as the session. Built once on first use.
 	attachmentMu   sync.Mutex
 	attachmentJobs map[string]*telAttachmentJob
+	photoQualityMu sync.Mutex
 	cacheMu        sync.Mutex
 	cache          *telCache
 	// lang is the UI language the page connected with, declared to Telegram

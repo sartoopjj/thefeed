@@ -123,8 +123,9 @@ type ProfileList struct {
 	// A pointer, not a bool: nil means the user has never chosen, and only then
 	// does the default apply. A plain bool could not tell "turned it off" from
 	// "never touched it", since omitempty drops a false entirely.
-	TelWatch     *bool  `json:"telWatch,omitempty"`
-	TelQuerySize string `json:"telQuerySize,omitempty"`
+	TelWatch        *bool               `json:"telWatch,omitempty"`
+	TelQuerySize    string              `json:"telQuerySize,omitempty"`
+	TelPhotoQuality *telPhotoPreference `json:"telPhotoQuality,omitempty"`
 	// TelLastServer is the config the Telegram session was last connected on,
 	// so opening the app can go straight back to it. In memory it would be lost
 	// on every client restart, which is exactly when getting back on matters.
@@ -630,6 +631,7 @@ func (s *Server) serve(ln net.Listener) error {
 	mux.HandleFunc("/api/tel/accounts", s.handleTelAccounts)
 	mux.HandleFunc("/api/tel/info", s.handleTelInfo)
 	mux.HandleFunc("/api/tel/query-size", s.handleTelQuerySize)
+	mux.HandleFunc("/api/tel/photo-quality", s.handleTelPhotoQuality)
 	mux.HandleFunc("/api/tel/connect", s.handleTelConnect)
 	mux.HandleFunc("/api/tel/disconnect", s.handleTelDisconnect)
 	mux.HandleFunc("/api/tel/credentials", s.handleTelCredentials)

@@ -95,6 +95,32 @@ eq('cached messages are NOT stamped', Object.keys(fromDisk.statsAt), []);
 eq('so the refresh still asks about them',
   telStatsWanted(Object.assign(fromDisk, { statsAt: fromDisk.statsAt })).sort(), [10, 11]);
 
+const alreadyShown = {msgs: [{id: 10, replyTo: 2, views: 10, reactions: [{emoji: '👍', count: 1}]}]};
+const refreshed = {id: 10, replyTo: 2, views: 15, reactions: [{emoji: '👍', count: 3}], replyQuote: 'Earlier text'};
+merge(alreadyShown, [refreshed], true);
+eq('a fresh copy updates the quote and counters without a message edit', alreadyShown.msgs[0], refreshed);
+eq('the updated message needs no separate reaction request', telStatsWanted(alreadyShown), []);
+merge(alreadyShown, [{id: 10, views: 10, reactions: [{emoji: '👍', count: 1}]}], false);
+eq('the cached copy cannot roll the fresh reaction counts back', alreadyShown.msgs[0], refreshed);
+merge(alreadyShown, [{id: 10}], true);
+eq('a fresh message with no reactions clears the last reaction', alreadyShown.msgs[0].reactions, []);
+merge(alreadyShown, [{id: 10, reactions: [{emoji: '👍', count: 1}]}], false);
+eq('reading an older cache does not bring back a removed reaction', alreadyShown.msgs[0].reactions, []);
+
+const refreshFn = src.match(/async function telRefreshStats\([\s\S]*?\n}/)[0];
+const peer = {kind: 'channel'};
+const held = {msgs:[{id: 20, views: 10, reactions: [{emoji: '👍', count: 1}]}]};
+const refresh = new Function(
+  'telState', 'telThread', 'telFileTransfer', 'telStatsWanted', 'telStepsMore',
+  'telBgOp', 'telCallQuiet', 'telPeerKey', 'telRender',
+  'var telStatsCtl = null;' + refreshFn + '; return telRefreshStats;',
+)({peer,stepNo:0}, () => held, () => false, () => [20], () => {},
+  (_, fn) => fn(), (_, body) => ({stats:[body.what === 'views' ? {id:20,views:15} : {id:20,reactions:[]}]}),
+  () => 'channel:1', () => {});
+await refresh('channel:1', peer);
+eq('an explicit empty reaction refresh removes the counter and keeps fresh views',
+  held.msgs[0], {id:20,views:15,reactions:[]});
+
 // The cache prime is the caller that must pass false.
 const primeFn = src.match(/async function telPrimeThreadFromCache\([\s\S]*?\n}/)[0];
 eq('priming from cache does not claim freshness',

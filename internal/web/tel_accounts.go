@@ -43,13 +43,14 @@ func (h *telHub) identity() *telIdentity {
 }
 
 type telAccount struct {
-	ID         string `json:"id"`
-	APIID      int    `json:"apiId,omitempty"`
-	APIHash    string `json:"apiHash,omitempty"`
-	Authorized bool   `json:"authorized,omitempty"`
-	LastServer string `json:"lastServer,omitempty"`
-	Watch      *bool  `json:"watch,omitempty"`
-	QuerySize  string `json:"querySize,omitempty"`
+	ID           string              `json:"id"`
+	APIID        int                 `json:"apiId,omitempty"`
+	APIHash      string              `json:"apiHash,omitempty"`
+	Authorized   bool                `json:"authorized,omitempty"`
+	LastServer   string              `json:"lastServer,omitempty"`
+	Watch        *bool               `json:"watch,omitempty"`
+	QuerySize    string              `json:"querySize,omitempty"`
+	PhotoQuality *telPhotoPreference `json:"photoQuality,omitempty"`
 }
 
 func (s *Server) telAccountsPath() string {

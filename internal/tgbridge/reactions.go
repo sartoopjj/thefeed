@@ -16,7 +16,7 @@ import (
 type MessageStats struct {
 	ID        int        `json:"id"`
 	Views     int        `json:"views,omitempty"`
-	Reactions []Reaction `json:"reactions,omitempty"`
+	Reactions []Reaction `json:"reactions,omitzero"`
 }
 
 // maxStatIDs is the backstop, not the budget. The caller asks about a

@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -15,10 +14,12 @@ import (
 )
 
 type telAttachmentStatus struct {
-	State    string `json:"state"`
-	Stage    string `json:"stage,omitempty"`
-	Received int64  `json:"received"`
-	Total    int64  `json:"total"`
+	PhotoQuality         *string `json:"photoQuality,omitempty"`
+	ExplicitPhotoQuality bool    `json:"explicitPhotoQuality,omitempty"`
+	State                string  `json:"state"`
+	Stage                string  `json:"stage,omitempty"`
+	Received             int64   `json:"received"`
+	Total                int64   `json:"total"`
 }
 
 type telAttachmentJob struct {
@@ -179,15 +180,11 @@ func (h *telHub) awaitTransferConnection(ctx context.Context, gen uint64, wait *
 	return ctx.Err()
 }
 
-func (h *telHub) attachmentJobRequest(p tgbridge.Peer, id int, start, cancel bool, download telAttachmentDownloadFrom) (telAttachmentStatus, error) {
+func (h *telHub) attachmentJobRequest(p tgbridge.Peer, id int, start, cancel bool, download telAttachmentDownloadFrom, quality ...string) (telAttachmentStatus, error) {
 	h.attachmentMu.Lock()
 	defer h.attachmentMu.Unlock()
 	c := h.store()
-	channelID := int64(0)
-	if p.ChannelBased() {
-		channelID = p.ID
-	}
-	key := fmt.Sprintf("%s/%d", attachmentNamespace(telCacheKey(p), channelID), id)
+	key := newTelAttachmentEntry(p, id, quality).indexKey()
 	j := h.attachmentJobs[key]
 	if cancel && j != nil {
 		j.restart = nil
@@ -203,7 +200,7 @@ func (h *telHub) attachmentJobRequest(p tgbridge.Peer, id int, start, cancel boo
 		h.attachmentMu.Lock()
 		j = h.attachmentJobs[key]
 	}
-	received, total, ready := c.attachmentProgress(p, id)
+	received, total, ready := c.attachmentProgress(p, id, quality...)
 	s := telAttachmentStatus{State: "idle", Received: received, Total: total}
 	if ready {
 		s.State = "ready"
@@ -238,12 +235,12 @@ func (h *telHub) attachmentJobRequest(p tgbridge.Peer, id int, start, cancel boo
 		return s, nil
 	}
 
-	return h.startAttachmentLocked(c, key, p, id, download, s)
+	return h.startAttachmentLocked(c, key, p, id, download, s, quality...)
 }
 
 // Only start a successor after the previous writer closed its checkpoint.
-func (h *telHub) startAttachmentLocked(c *telCache, key string, p tgbridge.Peer, id int, download telAttachmentDownloadFrom, s telAttachmentStatus) (telAttachmentStatus, error) {
-	entry, hit, err := c.attachmentRequest(p, id, false)
+func (h *telHub) startAttachmentLocked(c *telCache, key string, p tgbridge.Peer, id int, download telAttachmentDownloadFrom, s telAttachmentStatus, quality ...string) (telAttachmentStatus, error) {
+	entry, hit, err := c.attachmentRequest(p, id, false, quality...)
 	if hit != nil {
 		hit.Close()
 		s.State = "ready"
@@ -290,18 +287,18 @@ func (h *telHub) startAttachmentLocked(c *telCache, key string, p tgbridge.Peer,
 			defer h.attachmentMu.Unlock()
 			if h.attachmentJobs[key] == j {
 				if j.restart != nil && base.Err() == nil {
-					_, err := h.startAttachmentLocked(c, key, p, id, j.restart, telAttachmentStatus{})
+					_, err := h.startAttachmentLocked(c, key, p, id, j.restart, telAttachmentStatus{}, quality...)
 					if err == nil && h.attachmentJobs[key] != j {
 						return
 					}
 				}
-				if _, total, ready := c.attachmentProgress(p, id); ready || total > 0 {
+				if _, total, ready := c.attachmentProgress(p, id, quality...); ready || total > 0 {
 					delete(h.attachmentJobs, key)
 				}
 			}
 		}()
 		h.s.attachmentSlotsOnce.Do(func() { h.s.attachmentSlots = make(chan struct{}, 2) })
-		j.run(ctx, c, entry, p, id, download, h.s.attachmentSlots)
+		j.run(tgbridge.WithPhotoQuality(ctx, entry.PhotoQuality), c, entry, p, id, download, h.s.attachmentSlots)
 	})
 	s.State = "loading"
 	return s, nil
@@ -341,7 +338,7 @@ func (j *telAttachmentJob) run(ctx context.Context, c *telCache, e *telAttachmen
 		case <-ctx.Done():
 			return
 		}
-		before, _, _ := c.attachmentProgress(p, id)
+		before, _, _ := c.attachmentProgress(p, id, e.PhotoQuality)
 		err := func() error {
 			defer func() { <-slots }()
 			if ctx.Err() != nil {
@@ -367,7 +364,7 @@ func (j *telAttachmentJob) run(ctx context.Context, c *telCache, e *telAttachmen
 		if err := checkpoint(); err != nil {
 			return
 		}
-		after, _, _ := c.attachmentProgress(p, id)
+		after, _, _ := c.attachmentProgress(p, id, e.PhotoQuality)
 		wait := backoff.next(err, after > before)
 		if wait == 0 {
 			return

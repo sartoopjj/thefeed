@@ -496,6 +496,138 @@ async function exercise(browser, platform, theme) {
     await bubble(refused.name).getByText('You cannot send messages here.').waitFor();
     await bubble(refused.name).getByRole('button', {name:'Remove attachment'}).click();
     assert.equal(await bubble(refused.name).count(),0);
+    const photoRequests = [];
+    const downloadedPhotos = new Set();
+    const choicesByMessage = new Map();
+    let photoPreference;
+    await page.route('**/api/tel/photo-quality', async route => {
+      const body = route.request().postDataJSON();
+      assert.equal(body.mediaId, '90071992547409' + body.msgId);
+      choicesByMessage.set(body.msgId, body.photoQuality);
+      photoPreference = {id: body.id, edge: body.edge};
+      return route.fulfill({json: {ok: true}});
+    });
+    await page.route('**/api/tel/info', route => route.fulfill({json:{photoQuality: photoPreference}}));
+    const qualityPhoto = async route => {
+      const body = route.request().postDataJSON();
+      if (![70, 71, 72].includes(body.msgId)) return route.fallback();
+      let quality = body.photoQuality || '';
+      const explicit = body.restorePhoto && choicesByMessage.has(body.msgId);
+      if (explicit) {
+        quality = choicesByMessage.get(body.msgId);
+      } else if (body.restorePhoto && !downloadedPhotos.has(body.msgId + ':' + quality)) {
+        quality = ['', 'x'].find(q => downloadedPhotos.has(body.msgId + ':' + q)) ?? quality;
+      }
+      const key = body.msgId + ':' + quality;
+      const imageBytes = quality === 'x' ? Buffer.concat([photo, Buffer.alloc(photo.length)]) : photo;
+      if (body.background && !downloadedPhotos.has(key)) {
+        photoRequests.push(key);
+        downloadedPhotos.add(key);
+      }
+      if (body.cachedOnly) {
+        assert.ok(downloadedPhotos.has(key));
+        return route.fulfill({body: imageBytes, headers: {
+          'Content-Length': String(imageBytes.length),
+          'X-Attachment-Mime': 'image/jpeg',
+        }});
+      }
+      const ready = downloadedPhotos.has(key);
+      return route.fulfill({json: {
+        state: ready ? 'ready' : 'idle',
+        total: imageBytes.length,
+        received: ready ? imageBytes.length : 0,
+        ...(body.restorePhoto ? {photoQuality:quality, explicitPhotoQuality:explicit} : {}),
+      }});
+    };
+    await page.route('**/api/tel/attachment', qualityPhoto);
+    try {
+      await page.evaluate(() => {
+        const th = telThread(telPeerKey(telState.peer));
+        for (const id of [70, 71, 72]) {
+          th.msgs.push({id, media: 'photo', mediaId: '90071992547409' + id,
+            mediaSize: 8192, mediaWidth: 1200, mediaHeight: 600, photoQualities: [
+              {id: 's', width: 300, height: 150, size: 8192},
+              {id: 'x', width: 1200, height: 600, size: 16384},
+            ]});
+        }
+        telRender();
+      });
+      async function openQualityMenu(id) {
+        assert.equal(await button(id, 'Photo quality').count(), 0, 'downloaded photos use the message menu');
+        await menuButton(id).click();
+        await menuAction('Photo quality').click();
+      }
+      const inlineQuality = button(70, 'Photo quality');
+      await inlineQuality.waitFor();
+      const qualityBox = await inlineQuality.boundingBox();
+      const downloadBox = await button(70, 'Download').boundingBox();
+      assert.equal(qualityBox.y, downloadBox.y, 'quality and download share a row');
+      await inlineQuality.click();
+      await sheet.getByText('Photo quality', {exact:true}).waitFor();
+      assert.equal(await menuAction(/300 × 150.*8/).getAttribute('aria-pressed'), 'true');
+      assert.deepEqual(photoRequests, [], 'opening the picker must not download');
+      await menuAction(/1200 × 600.*16/).click();
+      await button(70, 'Download').getByText(/16/).waitFor();
+      assert.deepEqual(photoRequests, [], 'selecting an undownloaded quality must wait for Download');
+      await button(70, 'Download').click();
+      await page.waitForFunction(() => telAttachments.get(70)?.blob?.size === 16384);
+      await button(71, 'Download').click();
+      await page.waitForFunction(() => telAttachments.get(71)?.blob?.size === 16384);
+      await openQualityMenu(70);
+      assert.equal(await menuAction(/1200 × 600.*16/).getAttribute('aria-pressed'), 'true');
+      const saved = page.waitForResponse(r => r.url().endsWith('/api/tel/photo-quality') && r.ok());
+      await menuAction(/300 × 150.*8/).click();
+      await saved;
+      await button(70, 'Download').getByText(/8/).waitFor();
+      assert.deepEqual(photoRequests, ['70:x', '71:x'], 'changing a displayed photo to an uncached quality waits');
+      await page.evaluate(async () => {
+        localStorage.removeItem('tel-photo-quality:' + telPageAccount);
+        telPhotoPreference = null;
+        const info = await telFetch('/api/tel/info');
+        telState.info = Object.assign(telState.info || {}, info);
+        delete telThread(telPeerKey(telState.peer)).photoQuality;
+        telClearAttachments();
+        telRender();
+      });
+      await button(70, 'Download').getByText(/8/).waitFor();
+      await button(72, 'Download').getByText(/8/).waitFor();
+      await page.waitForFunction(() => telAttachments.get(71)?.blob?.size === 16384);
+      assert.deepEqual(photoRequests, ['70:x','71:x'], 'restore keeps a cached variant and respects an uncached manual choice');
+      await button(70, 'Download').click();
+      await page.waitForFunction(() => telAttachments.get(70)?.blob?.size === 8192);
+      await button(70, 'Open').click();
+      const lightbox = page.locator('#mediaLightbox');
+      const viewerQuality = lightbox.getByRole('button', {name:'Photo quality',exact:true});
+      await viewerQuality.click();
+      await lightbox.locator('#telSheet').waitFor();
+      await page.keyboard.press('Escape');
+      await sheet.waitFor({state:'detached'});
+      assert.equal(await lightbox.isVisible(), true, 'closing the picker keeps the image open');
+      await viewerQuality.click();
+      await menuAction(/1200 × 600.*16/).click();
+      await lightbox.waitFor({state:'detached'});
+      await page.waitForFunction(() => telAttachments.get(70)?.blob?.size === 16384);
+      assert.deepEqual(photoRequests, ['70:x', '71:x', '70:'], 'switching back must reuse the downloaded quality');
+      assert.equal(photoPreference.id,'x');
+      const emptyReaction = async route => {
+        const body = route.request().postDataJSON();
+        assert.ok(body.ids.includes(72), 'the visible message is included in the counter refresh');
+        return route.fulfill({json:{ok:true,stats:body.what === 'reactions' ? [{id:72,reactions:[]}] : [{id:72,views:5}]}});
+      };
+      await page.route('**/api/tel/stats', emptyReaction);
+      try {
+        await page.evaluate(() => {
+          telFindMsg(72).reactions = [{emoji:'👍',count:1}];
+          telRender();
+          document.querySelector('.tel-msg[data-mid="72"]').scrollIntoView();
+        });
+        const count = page.locator('.tel-msg[data-mid="72"] .tel-react-n');
+        assert.equal(await count.innerText(), '1');
+        await page.evaluate(() => telRefreshStats(telPeerKey(telState.peer), telState.peer));
+        await count.waitFor({state:'detached'});
+      } finally { await page.unroute('**/api/tel/stats', emptyReaction); }
+    } finally { await page.unroute('**/api/tel/attachment', qualityPhoto); }
+
     await page.route('**/api/tel/accounts', async route => {
       if (route.request().method() === 'POST') {
         assert.deepEqual(route.request().postDataJSON(), {});
@@ -514,8 +646,14 @@ async function exercise(browser, platform, theme) {
     await page.getByRole('button', {name:'Add account',exact:true}).click();
     await page.waitForURL(/telAccount=2222222222222222/);
     assert.deepEqual(errors, []);
-    console.log(platform, theme, 'attachment fixtures passed');
-  } finally { await page.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } finally {
+    await page.close();
+    await new Promise(resolve => {
+      server.close(resolve);
+      server.closeAllConnections();
+    });
+  }
+  console.log(platform, theme, 'attachment fixtures passed');
 }
 
 (async () => {

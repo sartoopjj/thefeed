@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// Built-in starter profiles offered in the import UI. Both share the
-// resolver preset below.
+// Built-in starter profiles offered in the import UI share the resolver preset below.
 
 type defaultProfile struct {
 	Nickname     string   `json:"nickname"`
@@ -62,6 +61,12 @@ var defaultProfiles = []defaultProfile{
 		ExtraDomains: []string{
 			b64("Y2h0LnNhcnRvLndlYnNpdGU="),
 		},
+	},
+	{
+		Nickname:  "پروکسی تلگرام | telegram proxy",
+		Domain:    b64("dGxnLmZlZWRwcnguc3BhY2U="),
+		Key:       b64("c2FydG8="),
+		ServerKey: "YDruZYhR_EtIhTmlUwXSVzWNhLNsOnOrtFaHkfoOjUo",
 	},
 }
 

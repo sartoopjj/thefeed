@@ -36,15 +36,23 @@ func (h *telHub) serveAttachment(w http.ResponseWriter, r *http.Request, downloa
 	var req struct {
 		Peer                           tgbridge.Peer
 		MsgID                          int
+		PhotoQuality                   string
+		RestorePhoto                   bool
+		MediaID                        int64 `json:"mediaId,string"`
 		CachedOnly                     bool
 		Background, StatusOnly, Cancel bool
 	}
-	if err := h.s.telDecode(r, &req); err != nil || req.Peer.ID <= 0 || req.MsgID <= 0 {
+	if err := h.s.telDecode(r, &req); err != nil || req.Peer.ID <= 0 || req.MsgID <= 0 || !tgbridge.ValidPhotoQuality(req.PhotoQuality) {
 		http.Error(w, "bad request", 400)
 		return
 	}
 	if !req.CachedOnly && (req.Background || req.StatusOnly || req.Cancel) {
-		status, err := h.attachmentJobRequest(req.Peer, req.MsgID, req.Background && !req.StatusOnly, req.Cancel, downloadFrom)
+		restore := req.StatusOnly && req.RestorePhoto && req.MediaID > 0 && !req.Cancel && !req.Background
+		var explicit bool
+		if restore {
+			req.PhotoQuality, explicit = h.store().restorePhotoQuality(req.Peer, req.MsgID, req.MediaID, req.PhotoQuality)
+		}
+		status, err := h.attachmentJobRequest(req.Peer, req.MsgID, req.Background && !req.StatusOnly, req.Cancel, downloadFrom, req.PhotoQuality)
 		if err != nil {
 			code := http.StatusServiceUnavailable
 			if errors.Is(err, tgbridge.ErrAttachmentUnavailable) {
@@ -53,11 +61,15 @@ func (h *telHub) serveAttachment(w http.ResponseWriter, r *http.Request, downloa
 			http.Error(w, err.Error(), code)
 			return
 		}
+		if restore {
+			status.PhotoQuality = &req.PhotoQuality
+			status.ExplicitPhotoQuality = explicit
+		}
 		writeJSON(w, status)
 		return
 	}
 	cache := h.store()
-	pending, hit, lookupErr := cache.attachmentRequest(req.Peer, req.MsgID, req.CachedOnly)
+	pending, hit, lookupErr := cache.attachmentRequest(req.Peer, req.MsgID, req.CachedOnly, req.PhotoQuality)
 	if hit != nil {
 		serveCachedTelAttachment(w, r, hit)
 		return
@@ -78,7 +90,7 @@ func (h *telHub) serveAttachment(w http.ResponseWriter, r *http.Request, downloa
 	complete := false
 	defer func() { cache.finishAttachment(pending, stage, complete) }()
 	started := false
-	err := download(r.Context(), req.Peer, req.MsgID, func(a *tgbridge.Attachment) (io.Writer, error) {
+	err := download(tgbridge.WithPhotoQuality(r.Context(), req.PhotoQuality), req.Peer, req.MsgID, func(a *tgbridge.Attachment) (io.Writer, error) {
 		out := beginTelAttachment(w, a)
 		started = true
 		if pending != nil {

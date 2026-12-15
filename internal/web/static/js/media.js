@@ -1089,6 +1089,7 @@ function showImageLightbox(blobURL, alt) {
   var imgEl = overlay.querySelector('.media-lightbox-img');
   var zoomBusy = false;
   attachPinchZoom(imgEl, function (busy) { zoomBusy = busy; }, close);
+  return overlay;
 }
 
 function mediaDismissSwipe(start, end) {
