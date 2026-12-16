@@ -300,6 +300,30 @@ func TestRoundVideoDocumentFlag(t *testing.T) {
 	}
 }
 
+func TestGIFPreviewDimensions(t *testing.T) {
+	image := &tg.DocumentAttributeImageSize{W: 144, H: 320}
+	video := &tg.DocumentAttributeVideo{W: 288, H: 640}
+	for _, tt := range []struct {
+		name          string
+		attrs         []tg.DocumentAttributeClass
+		width, height int
+	}{
+		{"image dimensions", []tg.DocumentAttributeClass{image}, 144, 320},
+		{"video dimensions take precedence", []tg.DocumentAttributeClass{image, video}, 288, 640},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			media := &tg.MessageMediaDocument{}
+			media.SetDocument(&tg.Document{ID: 1, MimeType: "image/gif", Size: 1, Attributes: tt.attrs})
+			msg := &tg.Message{}
+			msg.SetMedia(media)
+			got, ok := messageFrom(msg, nil)
+			if !ok || got.Media != MediaGIF || got.MediaWidth != tt.width || got.MediaHeight != tt.height {
+				t.Fatalf("got %s %dx%d, want GIF %dx%d", got.Media, got.MediaWidth, got.MediaHeight, tt.width, tt.height)
+			}
+		})
+	}
+}
+
 // Nothing is downloaded, so the KIND of an attachment is all the user gets:
 // "a sticker went past" beats an unexplained gap in the conversation.
 func TestMediaKinds(t *testing.T) {

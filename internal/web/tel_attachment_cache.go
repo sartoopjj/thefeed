@@ -29,6 +29,7 @@ type telAttachmentEntry struct {
 	PeerKey      string
 	ChannelID    int64 // zero for account-wide box deletions
 	MsgID        int
+	SlideID      int64  `json:",omitempty"`
 	PhotoQuality string `json:",omitempty"`
 	Info         tgbridge.Attachment
 	File         string
@@ -40,6 +41,15 @@ type telAttachmentEntry struct {
 	invalid      bool
 	revoked      bool // cursor gap; keep reservation until its writer closes
 	onRevoke     context.CancelFunc
+}
+
+type telAttachmentVariant struct {
+	quality string
+	slide   int64
+}
+
+func (e *telAttachmentEntry) variant() telAttachmentVariant {
+	return telAttachmentVariant{quality: e.PhotoQuality, slide: e.SlideID}
 }
 
 func attachmentDir(cachePath string) string {
@@ -60,6 +70,9 @@ func attachmentNamespace(key string, channelID int64) string {
 
 func (e *telAttachmentEntry) indexKey() string {
 	key := fmt.Sprintf("%s/%d", attachmentNamespace(e.PeerKey, e.ChannelID), e.MsgID)
+	if e.SlideID != 0 {
+		key += fmt.Sprintf("/slide/%d", e.SlideID)
+	}
 	if e.PhotoQuality != "" {
 		key += "/" + e.PhotoQuality
 	}
@@ -85,6 +98,14 @@ func (c *telCache) attachmentNamespacesLocked(key string) []string {
 }
 
 func (e *telAttachmentEntry) matches(m tgbridge.Message) bool {
+	if e.SlideID != 0 {
+		slide := slices.IndexFunc(m.Slides, func(s tgbridge.PhotoSlide) bool { return s.MediaID == e.SlideID })
+		if slide < 0 {
+			return false
+		}
+		p := m.Slides[slide]
+		m.Media, m.MediaID, m.MediaSize, m.PhotoQualities = tgbridge.MediaPhoto, p.MediaID, p.MediaSize, p.PhotoQualities
+	}
 	if m.Protected || m.Timed || m.Expires != 0 || m.Media == "" {
 		return false
 	}
@@ -177,6 +198,29 @@ func (c *telCache) checkAttachmentPeerLocked(p tgbridge.Peer) bool {
 		return c.invalidateAttachmentsLocked(func(e *telAttachmentEntry) bool { return attachmentNamespace(e.PeerKey, e.ChannelID) == namespace })
 	}
 	return false
+}
+
+// A slideshow can be older than the retained message window. Invalidate by
+// the actual attachment keys, even when the previous slide list was evicted.
+func (c *telCache) checkSlidesLocked(key string, rows map[int]tgbridge.Message) {
+	if len(c.data.Attachments)+len(c.data.Partials)+len(c.pendingAttachments) == 0 {
+		return
+	}
+	namespaces := c.attachmentNamespacesLocked(key)
+	c.invalidateAttachmentsLocked(func(e *telAttachmentEntry) bool {
+		if e.SlideID == 0 {
+			return false
+		}
+		m, ok := rows[e.MsgID]
+		if !ok || !slices.Contains(namespaces, attachmentNamespace(e.PeerKey, e.ChannelID)) {
+			return false
+		}
+		if e.Info.MediaID == 0 { // reserved, before the bridge supplied metadata
+			return m.Protected || m.Timed || m.Expires != 0 ||
+				!slices.ContainsFunc(m.Slides, func(s tgbridge.PhotoSlide) bool { return s.MediaID == e.SlideID })
+		}
+		return !e.matches(m)
+	})
 }
 
 func (c *telCache) checkAttachmentMessageLocked(key string, m tgbridge.Message) {
@@ -308,7 +352,7 @@ func (c *telCache) reusableStickerLocked(e *telAttachmentEntry) (tgbridge.Messag
 // Reuse the original encrypted blob without adding a second index entry.
 // Deletion, cache limits and sign-out can still remove it in the usual way.
 func (c *telCache) openSharedStickerLocked(e *telAttachmentEntry) *telAttachmentReader {
-	if e.PhotoQuality != "" {
+	if e.PhotoQuality != "" || e.SlideID != 0 {
 		return nil
 	}
 	target, ok := c.reusableStickerLocked(e)
@@ -346,19 +390,19 @@ func (c *telCache) openSharedStickerLocked(e *telAttachmentEntry) *telAttachment
 	return nil
 }
 
-func newTelAttachmentEntry(p tgbridge.Peer, id int, quality []string) *telAttachmentEntry {
+func newTelAttachmentEntry(p tgbridge.Peer, id int, variants []telAttachmentVariant) *telAttachmentEntry {
 	e := &telAttachmentEntry{PeerKey: telCacheKey(p), MsgID: id}
 	if p.ChannelBased() {
 		e.ChannelID = p.ID
 	}
-	if len(quality) > 0 {
-		e.PhotoQuality = quality[0]
+	if len(variants) > 0 {
+		e.PhotoQuality, e.SlideID = variants[0].quality, variants[0].slide
 	}
 	return e
 }
 
-func (c *telCache) attachmentRequest(p tgbridge.Peer, id int, local bool, quality ...string) (*telAttachmentEntry, *telAttachmentReader, error) {
-	e := newTelAttachmentEntry(p, id, quality)
+func (c *telCache) attachmentRequest(p tgbridge.Peer, id int, local bool, variants ...telAttachmentVariant) (*telAttachmentEntry, *telAttachmentReader, error) {
+	e := newTelAttachmentEntry(p, id, variants)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	k := e.indexKey()
@@ -377,6 +421,9 @@ func (c *telCache) attachmentRequest(p tgbridge.Peer, id int, local bool, qualit
 				continue
 			}
 			if m.Protected || m.Timed || m.Expires != 0 {
+				return nil, nil, tgbridge.ErrAttachmentUnavailable
+			}
+			if e.SlideID != 0 && !slices.ContainsFunc(m.Slides, func(s tgbridge.PhotoSlide) bool { return s.MediaID == e.SlideID }) {
 				return nil, nil, tgbridge.ErrAttachmentUnavailable
 			}
 			hit = hit && entry.matches(m)
@@ -452,6 +499,9 @@ func (w *attachmentWrite) Write(p []byte) (int, error) {
 // the authoritative identity obtained by this download in the sealed thread
 // so later history refreshes can reconcile it with the same representation.
 func (c *telCache) setAttachmentInfoLocked(e *telAttachmentEntry, a *tgbridge.Attachment) bool {
+	if e.SlideID != 0 && a.MediaID != e.SlideID {
+		return false
+	}
 	e.Info = tgbridge.Attachment{Name: a.Name, MIME: a.MIME, Size: a.Size, MediaID: a.MediaID, EditDate: a.EditDate}
 	msgs := c.data.Threads[e.PeerKey].Msgs
 	for i := range msgs {
@@ -462,11 +512,13 @@ func (c *telCache) setAttachmentInfoLocked(e *telAttachmentEntry, a *tgbridge.At
 		if !e.matches(*m) {
 			return false
 		}
-		if m.Media == tgbridge.MediaSticker && m.MediaID == 0 {
+		if m.Media == tgbridge.MediaSticker && m.MediaID == 0 && e.SlideID == 0 {
 			m.MediaID = a.MediaID
 		}
-		break
+		return true
 	}
+	// An older page can still be open. The bridge verified the requested
+	// photo against its parent message and we checked its identity above.
 	return true
 }
 
@@ -839,8 +891,8 @@ func (c *telCache) checkpointAttachment(e *telAttachmentEntry, w *attachmentWrit
 	return nil
 }
 
-func (c *telCache) attachmentProgress(p tgbridge.Peer, id int, quality ...string) (int64, int64, bool) {
-	e := newTelAttachmentEntry(p, id, quality)
+func (c *telCache) attachmentProgress(p tgbridge.Peer, id int, variants ...telAttachmentVariant) (int64, int64, bool) {
+	e := newTelAttachmentEntry(p, id, variants)
 	k := e.indexKey()
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -427,6 +427,7 @@ func (c *telCache) MergeThread(key string, msgs []tgbridge.Message) {
 		c.checkAttachmentMessageLocked(key, m)
 		byID[m.ID] = m
 	}
+	c.checkSlidesLocked(key, byID)
 	merged := make([]tgbridge.Message, 0, len(byID))
 	for _, m := range byID {
 		merged = append(merged, m)
@@ -434,7 +435,14 @@ func (c *telCache) MergeThread(key string, msgs []tgbridge.Message) {
 	merged, _ = telLiveMessages(merged, time.Now())
 	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
 	if len(merged) > telCacheMaxPerThread {
-		merged = merged[len(merged)-telCacheMaxPerThread:]
+		// Leave a cut album for the next older page, including its caption.
+		start := len(merged) - telCacheMaxPerThread
+		if id := merged[start].AlbumID; id != "" && id != "0" && merged[start-1].AlbumID == id {
+			for start < len(merged)-1 && merged[start].AlbumID == id {
+				start++
+			}
+		}
+		merged = merged[start:]
 	}
 	c.seq++
 	t.Msgs, t.Touched = merged, c.seq

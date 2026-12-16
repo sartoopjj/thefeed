@@ -297,7 +297,7 @@ func TestChatAttachmentReferenceUsesKnownPolicy(t *testing.T) {
 				if _, err := b.History(ctx, peer, 15, 0, 0); err != nil {
 					t.Fatal(err)
 				}
-				if b.attachmentRefs.files[msg.ID] == nil {
+				if b.attachmentRefs.files[attachmentRefKey{msg: msg.ID}] == nil {
 					t.Fatal("live history did not seed the reference")
 				}
 				if peer.Kind == PeerUser || peer.Kind == PeerBot {

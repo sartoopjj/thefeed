@@ -2087,7 +2087,15 @@ input.tel-fwd-search:focus {
 
 /* The bubble keeps its responsive max-width and the card fills its content row. */
 .tel-msg:has(> .tel-attachment) {
-  width: var(--tel-width, 324px);
+  width: 324px;
+}
+
+.tel-msg:has(> .tel-attachment > .tel-sized-media) {
+  width: clamp(112px, calc(var(--tel-preview-height, 420px) * var(--tel-aspect)), 324px);
+}
+
+.tel-msg:has(> .tel-attachment > .tel-video-note) {
+  width: 15rem;
 }
 
 .tel-attachment {
@@ -2110,6 +2118,191 @@ input.tel-fwd-search:focus {
 
 .tel-msg.out .tel-caption {
   background: var(--msg-out);
+}
+
+.tel-album-group {
+  flex: none;
+  align-self: flex-start;
+  width: 324px;
+  max-width: 78%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border-radius: 14px;
+  background: var(--msg-in);
+}
+
+.tel-album-group.out {
+  align-self: flex-end;
+  background: var(--msg-out);
+}
+
+.tel-album-header {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 7px 11px;
+}
+
+.tel-album-grid,
+.tel-album-files {
+  display: grid;
+  gap: 2px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.tel-album-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-radius: 14px 14px 0 0;
+  overflow: hidden;
+}
+
+.tel-album-group .tel-msg {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tel-album-group .tel-album-grid > .tel-msg {
+  width: 100%;
+  aspect-ratio: 1;
+  min-height: 124px;
+  align-self: stretch;
+  overflow: hidden;
+  border-radius: 0;
+}
+
+.tel-album-grid > .tel-msg:first-child:nth-last-child(odd) {
+  grid-column: 1 / -1;
+  aspect-ratio: 16 / 9;
+}
+
+/* Constrain only the album thumbnail. The viewer opens the original. */
+.tel-album-grid .tel-msg > .tel-attachment {
+  position: absolute;
+  inset: 0;
+  border-radius: 0;
+}
+
+.tel-album-grid .tel-attachment > .tel-sized-media {
+  height: 100%;
+  min-height: 0;
+  border-radius: 0;
+}
+
+.tel-album-grid .tel-photo-box .media-image-loaded,
+.tel-album-grid .tel-video-preview > video {
+  object-fit: cover;
+}
+
+.tel-album-grid .tel-msg .tel-msg-more {
+  display: grid;
+  place-items: center;
+  inset: 4px 4px auto auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: white;
+  background: rgb(0 0 0 / 55%);
+}
+
+.tel-album-grid .media-action {
+  justify-content: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+}
+
+.tel-album-grid .media-meta {
+  display: none;
+}
+
+.tel-album-grid .tel-photo-box[data-size]::after {
+  content: attr(data-size);
+  position: absolute;
+  bottom: 5px;
+  inset-inline-start: 5px;
+  padding: 1px 6px;
+  color: #fff;
+  background: rgb(0 0 0 / 55%);
+  border-radius: 10px;
+  font-size: var(--text-2xs);
+  pointer-events: none;
+}
+
+.tel-album-grid .media-progress-overlay {
+  box-sizing: border-box;
+  width: 96%;
+  padding: 6px;
+  font-size: var(--text-2xs);
+}
+
+.tel-album-grid .media-progress-text {
+  line-height: 1.3;
+  text-align: center;
+}
+
+.tel-album-grid .tel-video-placeholder {
+  padding: 6px;
+}
+
+.tel-album-grid .tel-attachment.downloading .tel-sized-media {
+  padding-top: 32px;
+}
+
+.tel-album-group > .tel-album-caption {
+  background: transparent;
+  cursor: pointer;
+}
+
+.tel-album-caption .tel-msg-meta {
+  margin-inline-start: auto;
+}
+
+@media (max-width: 768px) {
+  .tel-album-group { max-width: 86%; }
+}
+
+.tel-msg[data-slideshow] > .tel-attachment {
+  touch-action: pan-y;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.tel-slide-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  background: var(--msg-in);
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+}
+
+.tel-msg.out > .tel-slide-controls {
+  background: var(--msg-out);
+}
+
+.tel-slide-controls button {
+  flex: 0 0 44px;
+  height: 44px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 24px;
+  cursor: pointer;
+}
+
+.tel-slide-controls button:disabled {
+  opacity: .35;
+  cursor: default;
+}
+
+.tel-msg[data-slideshow] {
+  row-gap: 0;
+}
+
+.tel-msg[data-slideshow]:not(:has(> .tel-caption)) > .tel-slide-controls {
+  border-radius: 0 0 14px 14px;
 }
 
 .tel-caption > .tel-msg-text {
@@ -2135,13 +2328,6 @@ input.tel-fwd-search:focus {
   padding: 0;
   border: 0;
   background: transparent;
-}
-
-.tel-photo-box {
-  width: var(--tel-photo-width);
-  max-width: 100%;
-  aspect-ratio: var(--tel-photo-ratio);
-  background: var(--surface2);
 }
 
 .tel-photo-box .tel-photo-open {
@@ -2214,15 +2400,23 @@ input.tel-fwd-search:focus {
 }
 
 .tel-video-preview > video {
-  object-fit: cover;
   position: absolute;
   inset: 0;
   height: 100%;
 }
 
+.tel-sized-media {
+  width: 100%;
+  min-height: var(--tel-preview-min-height, 90px);
+  max-height: 420px;
+  aspect-ratio: var(--tel-aspect);
+}
+
+.tel-photo-box {
+  background: var(--surface2);
+}
+
 .tel-video-preview.tel-video-note {
-  width: min(100%, 15rem);
-  margin-inline: auto;
   aspect-ratio: 1;
   border-radius: 50%;
 }
@@ -2233,13 +2427,16 @@ input.tel-fwd-search:focus {
 
 .tel-video-placeholder {
   display: grid;
+  box-sizing: border-box;
+  grid-template-columns: minmax(0, 1fr);
   place-content: center;
   justify-items: center;
   gap: 8px;
+  padding-inline: 12px;
   color: #fff;
 }
 
-.tel-video-placeholder .media-progress-text {
+.tel-attachment .tel-video-placeholder > .media-progress-text {
   padding: 0;
 }
 
@@ -2314,14 +2511,15 @@ input.tel-fwd-search:focus {
 }
 
 .tel-msg:has(> .tel-sticker-card) {
-  width: 144px;
+  width: 128px;
 }
 
 .tel-sticker-pending {
   display: grid;
+  width: 100%;
+  height: 128px;
   place-items: center;
   gap: 6px;
-  min-height: 120px;
   align-content: center;
 }
 
@@ -2329,6 +2527,10 @@ input.tel-fwd-search:focus {
   font-size: 52px;
   line-height: 1.2;
   opacity: .8;
+}
+
+.tel-sticker-card.downloading .tel-sticker-pending > span {
+  font-size: 38px;
 }
 
 .tel-sticker-download {
@@ -2355,10 +2557,6 @@ input.tel-fwd-search:focus {
 
 .tel-sticker-pending .media-progress-bar {
   width: 90%;
-}
-
-.tel-msg:has(> .tel-sticker-card tel-sticker) {
-  width: fit-content;
 }
 
 tel-sticker {

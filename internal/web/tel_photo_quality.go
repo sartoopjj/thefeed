@@ -32,18 +32,19 @@ func (s *Server) handleTelPhotoQuality(w http.ResponseWriter, r *http.Request) {
 		Peer         tgbridge.Peer
 		MsgID        int
 		MediaID      int64 `json:"mediaId,string"`
+		SlideID      int64 `json:"slideId,string"`
 		PhotoQuality string
 	}
 	if s.telDecode(r, &req) != nil || req.ID == "" || !tgbridge.ValidPhotoQuality(req.ID) ||
 		req.Edge < 0 || req.Edge > 65535 || req.Peer.ID <= 0 || req.MsgID <= 0 || req.MediaID <= 0 ||
-		(req.PhotoQuality != "" && req.PhotoQuality != req.ID) {
+		(req.SlideID != 0 && req.SlideID != req.MediaID) || (req.PhotoQuality != "" && req.PhotoQuality != req.ID) {
 		http.Error(w, "invalid photo choice", http.StatusBadRequest)
 		return
 	}
 	// Serialize the choice and the default together when several tabs save.
 	h.photoQualityMu.Lock()
 	defer h.photoQualityMu.Unlock()
-	key := newTelAttachmentEntry(req.Peer, req.MsgID, nil).indexKey()
+	key := newTelAttachmentEntry(req.Peer, req.MsgID, []telAttachmentVariant{{slide: req.SlideID}}).indexKey()
 	if !h.store().setPhotoChoice(telPhotoChoice{Message: key, MediaID: req.MediaID, Quality: req.PhotoQuality}) {
 		http.Error(w, "could not save photo choice", http.StatusInternalServerError)
 		return
@@ -94,22 +95,32 @@ func (c *telCache) setPhotoChoice(choice telPhotoChoice) bool {
 
 // Restore honors a manual choice even before it downloads. The preferred
 // quality sets the default for photos with no complete cached copy.
-func (c *telCache) restorePhotoQuality(peer tgbridge.Peer, id int, mediaID int64, preferred string) (string, bool) {
-	base := newTelAttachmentEntry(peer, id, nil).indexKey()
+func (c *telCache) restorePhotoQuality(peer tgbridge.Peer, id int, mediaID int64, preferred string, slide int64) (string, bool) {
+	base := newTelAttachmentEntry(peer, id, []telAttachmentVariant{{slide: slide}}).indexKey()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var message *tgbridge.Message
+	var qualities []tgbridge.PhotoQuality
 	thread := c.data.Threads[telCacheKey(peer)]
 	for i := range thread.Msgs {
-		if thread.Msgs[i].ID == id && thread.Msgs[i].MediaID == mediaID {
-			message = &thread.Msgs[i]
-			break
+		m := &thread.Msgs[i]
+		if m.ID != id {
+			continue
 		}
+		if slide == 0 && m.MediaID == mediaID {
+			message, qualities = m, m.PhotoQualities
+		}
+		if slide != 0 && slide == mediaID {
+			if at := slices.IndexFunc(m.Slides, func(p tgbridge.PhotoSlide) bool { return p.MediaID == slide }); at >= 0 {
+				message, qualities = m, m.Slides[at].PhotoQualities
+			}
+		}
+		break
 	}
 	for _, choice := range c.data.PhotoChoices {
 		if choice.Message == base && choice.MediaID == mediaID && tgbridge.ValidPhotoQuality(choice.Quality) &&
-			(choice.Quality == "" || message == nil || len(message.PhotoQualities) == 0 ||
-				slices.ContainsFunc(message.PhotoQualities, func(q tgbridge.PhotoQuality) bool { return q.ID == choice.Quality })) {
+			(choice.Quality == "" || len(qualities) == 0 ||
+				slices.ContainsFunc(qualities, func(q tgbridge.PhotoQuality) bool { return q.ID == choice.Quality })) {
 			return choice.Quality, true
 		}
 	}

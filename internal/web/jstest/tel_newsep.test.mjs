@@ -152,7 +152,7 @@ const outMsg = id => ({ id, out: true });
 // The condition comes out of tel.js itself rather than being retyped here, so
 // loosening it in the renderer fails these cases instead of passing them.
 const cond = src.match(/if \((sepAfter && !sepDrawn && [^)]*)\) \{\n\s*html \+= '<div class="tel-new-sep"/)[1];
-const shouldDraw = new Function('sepAfter', 'sepDrawn', 'm', 'return !!(' + cond + ');');
+const shouldDraw = new Function('sepAfter', 'sepDrawn', 'm', 'first = true', 'newest = m.id', 'return !!(' + cond + ');');
 
 // Which message the line lands above, running the real condition over a page.
 const drawAt = (sepAfter, msgs) => {
@@ -175,6 +175,8 @@ eq('no mark means no line at all',
 // messages that does not exist.
 eq('drawn once per render',
   [shouldDraw(90, false, inMsg(91)), shouldDraw(90, true, inMsg(92))], [true, false]);
+eq('an album that straddles the boundary gets one line above the whole group',
+  [shouldDraw(90, false, inMsg(89), true, 92), shouldDraw(90, false, inMsg(91), false, 92)], [true, false]);
 
 // Suppressed while a search is on: the line belongs to the conversation's
 // order, and filtered results are not it.

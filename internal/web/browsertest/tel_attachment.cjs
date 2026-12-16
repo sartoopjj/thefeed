@@ -7,7 +7,7 @@ const path = require('node:path');
 const root = path.join(__dirname, '../static');
 const account = '0123456789abcdef';
 const file = Buffer.alloc(102401, 75);
-const scripts = ['icons', 'i18n', 'core', 'media', 'ui', 'tel'];
+const scripts = ['icons', 'i18n', 'core', 'media', 'ui', 'telstickers', 'tel'];
 const styles = ['base', 'components', 'messages', 'media', 'chat', 'tel'];
 const html = '<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
   styles.map(s => '<link rel="stylesheet" href="/css/' + s + '.css">').join('') +
@@ -16,6 +16,7 @@ const html = '<meta charset="utf-8"><meta name="viewport" content="width=device-
 
 async function exercise(browser, platform, theme) {
   const mobile = platform !== 'web';
+  const [photoWidth, photoHeight] = theme === 'light' ? [144, 320] : [300, 150];
   const page = await browser.newPage({
     serviceWorkers: 'block',
     viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -104,7 +105,7 @@ async function exercise(browser, platform, theme) {
   await page.context().route('**/*', route =>
     new URL(route.request().url()).origin === new URL(url).origin ? route.continue() : route.abort());
   async function mount(peerId = '17') {
-    await page.evaluate(({ peerId, theme, platform }) => {
+    await page.evaluate(({ peerId, theme, platform, photoWidth, photoHeight }) => {
       lang = 'en';
       document.documentElement.dataset.theme = theme;
       document.documentElement.classList.add('tel-section', 'tel-thread');
@@ -112,7 +113,7 @@ async function exercise(browser, platform, theme) {
       telState.authorized = true;
       const peer = { kind: 'channel', id: peerId, title: 'Fixture', readOnly: true };
       telThread(telPeerKey(peer)).msgs = [
-        { id: 1, media: 'photo', mediaId: '9007199254740992', mediaSize: 8192, mediaWidth:300, mediaHeight:150, text: 'Photo from the chat' },
+        { id: 1, media: 'photo', mediaId: '9007199254740992', mediaSize: 8192, mediaWidth: photoWidth, mediaHeight: photoHeight, text: 'Photo from the chat' },
         { id: 2, media: 'file', mediaName: 'notes.pdf', mediaSize: 102401 },
         { id: 3, media: 'photo', timed: true }, { id: 4, media: 'file', protected: true },
         { id: 5, media: 'file', expires: 123456 }, { id: 6, media: 'file', mediaName: 'stale.pdf' },
@@ -129,7 +130,7 @@ async function exercise(browser, platform, theme) {
         navigator.canShare = () => true;
         navigator.share = async ({ files: [f] }) => calls.push(['share', f.size, f.type, f.name]);
       }
-    }, { peerId, theme, platform });
+    }, { peerId, theme, platform, photoWidth, photoHeight });
   }
   const card = id => page.locator('#tel-attachment-' + id);
   const button = (id, name) => card(id).getByRole('button', { name, exact: true });
@@ -149,26 +150,28 @@ async function exercise(browser, platform, theme) {
   try {
     await page.goto(url + account);
     photo = Buffer.alloc(8192);
-    const jpeg = await page.evaluate(() => {
+    const jpeg = await page.evaluate(([width, height]) => {
       const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
       const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#247083'; ctx.fillRect(0, 0, 300, 150);
-      ctx.fillStyle = '#ffcb75'; ctx.beginPath(); ctx.arc(205, 56, 28, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#247083'; ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = '#ffcb75'; ctx.beginPath(); ctx.arc(width / 2, height / 2, 28, 0, Math.PI * 2); ctx.fill();
       return canvas.toDataURL('image/jpeg').split(',')[1];
-    });
+    }, [photoWidth, photoHeight]);
     Buffer.from(jpeg, 'base64').copy(photo);
     await mount();
     await button(1, 'Download').waitFor();
-    assert.ok(await card(1).locator('.tel-photo-box').evaluate(box =>
-      box.offsetHeight >= 120 && Math.abs(box.offsetWidth / box.offsetHeight - 2) < 0.13 &&
-      getComputedStyle(box).backgroundColor !== 'rgba(0, 0, 0, 0)'), 'photo reserves a visible area before download');
-    const photoSize = await card(1).locator('.tel-photo-box').evaluate(box => [box.offsetWidth, box.offsetHeight]);
+    const photoBox = card(1).locator('.tel-photo-box');
+    const photoSize = await photoBox.evaluate(box => [box.offsetWidth, box.offsetHeight]);
+    assert.ok(Math.abs(photoSize[0] / photoSize[1] - photoWidth / photoHeight) < 0.02, 'placeholder preserves the photo aspect ratio');
+    assert.notEqual(await photoBox.evaluate(box => getComputedStyle(box).backgroundColor), 'rgba(0, 0, 0, 0)');
     assert.equal(await page.locator('.tel-msg .media-card').count(), 5);
     assert.ok(await card(1).evaluate(el => {
       const caption = el.nextElementSibling;
-      return caption.classList.contains('tel-caption') && caption.offsetWidth === el.offsetWidth &&
+      return caption.classList.contains('tel-caption') && caption.offsetWidth === el.querySelector('.tel-photo-box').offsetWidth &&
         getComputedStyle(caption).backgroundColor !== 'rgba(0, 0, 0, 0)';
-    }), 'photo caption uses a full-width bubble');
+    }), 'photo and caption are the same width');
     assert.ok(await card(2).evaluate(el => getComputedStyle(el.parentElement).padding === '0px' &&
       el.querySelector('.media-file-icon svg').getBoundingClientRect().width >= 22), 'unframed file and large icon');
     // The local status endpoint can hang even though Telegram is still downloading.
@@ -265,12 +268,14 @@ async function exercise(browser, platform, theme) {
     cached.add(key);
     active.delete(key);
     await page.waitForFunction(sel => document.querySelector(sel)?.naturalWidth > 0, image);
-    assert.deepEqual(await card(1).locator('.tel-photo-box').evaluate(box => [box.offsetWidth, box.offsetHeight]), photoSize);
+    assert.deepEqual(await photoBox.evaluate(box => [box.offsetWidth, box.offsetHeight]), photoSize);
+    assert.deepEqual(await card(1).locator('img').evaluate(img => [img.naturalWidth, img.naturalHeight]), [photoWidth, photoHeight]);
     assert.ok(await card(1).evaluate(card => [card, card.closest('.tel-msg')].every(el => {
       const style = getComputedStyle(el);
       return style.borderTopWidth === '0px' && style.backgroundColor === 'rgba(0, 0, 0, 0)';
     })));
     await require('./tel_playback.cjs')(page, mobile);
+    await require('./tel_albums.cjs')(page, photo, mobile);
     await button(2, 'Download').click();
     await button(2,'Open').waitFor();
     // Tapping the filename itself dispatches the same open action as its icon.
@@ -358,7 +363,7 @@ async function exercise(browser, platform, theme) {
     await page.evaluate(() => { telResetData(); telRender(); });
     assert.equal(await page.locator('.media-card').count(), 0);
     assert.equal(cancellations, 1);
-    assert.ok(requests.every(r => !/[345]$/.test(r.key)));
+    assert.ok(requests.every(r => !/\/[345]$/.test(r.key)));
     await page.evaluate(() => {
       const peer = {kind:'user', id:'42', title:'Saved Messages'};
       telState.user = {id:'42'};
@@ -510,7 +515,7 @@ async function exercise(browser, platform, theme) {
     await page.route('**/api/tel/info', route => route.fulfill({json:{photoQuality: photoPreference}}));
     const qualityPhoto = async route => {
       const body = route.request().postDataJSON();
-      if (![70, 71, 72].includes(body.msgId)) return route.fallback();
+      if (![70, 71, 72, 73, 74, 75].includes(body.msgId)) return route.fallback();
       let quality = body.photoQuality || '';
       const explicit = body.restorePhoto && choicesByMessage.has(body.msgId);
       if (explicit) {
@@ -519,7 +524,8 @@ async function exercise(browser, platform, theme) {
         quality = ['', 'x'].find(q => downloadedPhotos.has(body.msgId + ':' + q)) ?? quality;
       }
       const key = body.msgId + ':' + quality;
-      const imageBytes = quality === 'x' ? Buffer.concat([photo, Buffer.alloc(photo.length)]) : photo;
+      const extraBytes = quality === 'x' ? photo.length : quality === 'm' ? photo.length / 2 : 0;
+      const imageBytes = Buffer.concat([photo, Buffer.alloc(extraBytes)]);
       if (body.background && !downloadedPhotos.has(key)) {
         photoRequests.push(key);
         downloadedPhotos.add(key);
@@ -540,6 +546,19 @@ async function exercise(browser, platform, theme) {
       }});
     };
     await page.route('**/api/tel/attachment', qualityPhoto);
+    const legacyLookups = new Map();
+    const fetchOldPhoto = route => {
+      const query = new URL(route.request().url()).searchParams;
+      const id = Number(query.get('offsetId')) - 1;
+      if (![73, 74].includes(id)) return route.fallback();
+      assert.equal(query.get('limit'), '1');
+      legacyLookups.set(id, (legacyLookups.get(id) || 0) + 1);
+      const sizes = [{id:'s',width:300,height:150,size:8192}];
+      if (id === 73) sizes.push({id:'x',width:1200,height:600,size:16384});
+      return route.fulfill({json:{ok:true,messages:[{id, media:'photo', mediaId:'90071992547409' + id,
+        mediaSize:8192, mediaWidth:1200, mediaHeight:600, photoQualities:sizes}]}});
+    };
+    await page.route('**/api/tel/history?*', fetchOldPhoto);
     try {
       await page.evaluate(() => {
         const th = telThread(telPeerKey(telState.peer));
@@ -550,8 +569,27 @@ async function exercise(browser, platform, theme) {
               {id: 'x', width: 1200, height: 600, size: 16384},
             ]});
         }
+        for (const id of [73, 74]) {
+          th.msgs.push({id, media:'photo', mediaId:'90071992547409' + id, mediaSize:8192, mediaWidth:1200, mediaHeight:600});
+        }
+        th.msgs.push({id:75, media:'photo', mediaId:'9007199254740975', mediaSize:8192, mediaWidth:720, mediaHeight:360,
+          photoQualities:[{id:'s',width:300,height:150,size:8192}, {id:'m',width:720,height:360,size:12288}]});
         telRender();
       });
+      await button(73, 'Photo quality').waitFor();
+      assert.equal(legacyLookups.size, 0, 'rendering a cached photo does not look up sizes');
+      for (let open = 0; open < 2; open++) {
+        await button(73, 'Photo quality').click();
+        await menuAction(/1200 × 600.*16/).waitFor();
+        assert.equal(legacyLookups.get(73), 1, 'only the first explicit open reads the old message');
+        await menuAction('Cancel').click();
+      }
+      await button(74, 'Photo quality').click();
+      await page.getByText('No other quality is available for this photo.', {exact:true}).waitFor();
+      assert.equal(legacyLookups.get(74), 1);
+      assert.equal(await button(74, 'Photo quality').count(), 0, 'one available quality needs no selector');
+      await button(74, 'Download').waitFor();
+      assert.deepEqual(photoRequests, [], 'looking up sizes does not download the photo');
       async function openQualityMenu(id) {
         assert.equal(await button(id, 'Photo quality').count(), 0, 'downloaded photos use the message menu');
         await menuButton(id).click();
@@ -609,6 +647,13 @@ async function exercise(browser, platform, theme) {
       await page.waitForFunction(() => telAttachments.get(70)?.blob?.size === 16384);
       assert.deepEqual(photoRequests, ['70:x', '71:x', '70:'], 'switching back must reuse the downloaded quality');
       assert.equal(photoPreference.id,'x');
+      await button(75, 'Photo quality').click();
+      assert.equal(await menuAction(/720 × 360.*12/).getAttribute('aria-pressed'), 'true');
+      assert.equal(await menuAction(/1200 × 600/).count(), 0, 'a missing preferred variant is never offered');
+      await menuAction('Cancel').click();
+      await button(75, 'Download').click();
+      await page.waitForFunction(() => telAttachments.get(75)?.blob?.size === 12288);
+      assert.equal(photoRequests.at(-1), '75:m', 'downloads the closest variant actually offered');
       const emptyReaction = async route => {
         const body = route.request().postDataJSON();
         assert.ok(body.ids.includes(72), 'the visible message is included in the counter refresh');
@@ -626,7 +671,10 @@ async function exercise(browser, platform, theme) {
         await page.evaluate(() => telRefreshStats(telPeerKey(telState.peer), telState.peer));
         await count.waitFor({state:'detached'});
       } finally { await page.unroute('**/api/tel/stats', emptyReaction); }
-    } finally { await page.unroute('**/api/tel/attachment', qualityPhoto); }
+    } finally {
+      await page.unroute('**/api/tel/history?*', fetchOldPhoto);
+      await page.unroute('**/api/tel/attachment', qualityPhoto);
+    }
 
     await page.route('**/api/tel/accounts', async route => {
       if (route.request().method() === 'POST') {

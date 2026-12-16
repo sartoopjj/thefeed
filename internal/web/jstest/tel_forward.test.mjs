@@ -176,7 +176,7 @@ eq('the bubble asks before drawing it', /!m\.service && telHasMsgMenu\(peer, m\)
   eq('unnamed source still marked', /\[tel_forwarded_msg\]/.test(api.fwd({ forwarded: true })), true);
   eq('an ordinary message has none', api.fwd({ text: 'x' }), '');
 }
-eq('every bubble draws it', /html \+= telFwdHTML\(m\) \+ telReplyHTML\(m, th\);/.test(src), true);
+eq('every bubble draws it', /header \+= telFwdHTML\(m\) \+ telReplyHTML\(m, th\);/.test(src), true);
 
 for (const k of ['tel_forward', 'tel_forward_to', 'tel_forward_hide_sender', 'tel_forward_hide_captions', 'tel_forward_silent',
   'tel_forward_search', 'tel_forward_none', 'tel_forwarded', 'tel_forwarded_from', 'tel_forwarded_msg', 'tel_err_forward',

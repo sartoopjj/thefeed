@@ -1372,14 +1372,15 @@ function telVisibleMsgIDs() {
   var box = document.getElementById('telMsgs');
   if (!box) return [];
   var top = box.getBoundingClientRect().top, bottom = top + box.clientHeight;
-  var out = [];
-  box.querySelectorAll('.tel-msg[data-mid]').forEach(function (el) {
+  // A long caption may be the only part of an album still in view.
+  var out = new Set();
+  box.querySelectorAll('.tel-msg[data-mid], [data-caption-mid]').forEach(function (el) {
     var r = el.getBoundingClientRect();
     if (r.bottom < top || r.top > bottom) return; // fully off screen
-    var id = parseInt(el.getAttribute('data-mid'), 10);
-    if (id > 0) out.push(id);
+    var id = Number(el.dataset.mid || el.dataset.captionMid);
+    if (id > 0) out.add(id);
   });
-  return out;
+  return Array.from(out);
 }
 
 // telStatsOnScroll asks about whatever scrolling brought into view, once it
@@ -1394,11 +1395,49 @@ function telStatsOnScroll() {
     if (!peer || telState.busy || telState.bg) return;
     if (!telReady()) return;
     var key = telPeerKey(peer);
-    if (!telStatsWanted(telThread(key)).length) return;
+    var th = telThread(key);
+    if (telRefreshLegacyAlbumPage(th, peer)) return;
+    if (!telStatsWanted(th).length) return;
     telRefreshStats(key, peer);
   }, TEL_STATS_SCROLL_MS);
 }
 window.telStatsOnScroll = telStatsOnScroll;
+
+function telRefreshLegacyAlbumPage(th, peer) {
+  if (!th.fetched || telFileTransfer() || (telState.searchIn === 'thread' && telState.search)) return false;
+  var visible = new Set(telVisibleMsgIDs());
+  var checked = th.albumMetadataChecked;
+  var index = th.msgs.findIndex(function (m) {
+    return visible.has(m.id) && telNeedsAlbumMetadata(m) && !(checked && checked.has(m.id));
+  });
+  if (index < 0) return false;
+  // Old local pages do not carry group IDs. Read one page around the visible
+  // message, including enough neighbors to cover albums split by pagination.
+  var targetID = th.msgs[index].id;
+  var last = Math.min(index + TEL_HISTORY_PAGE - 1, th.msgs.length - 1);
+  while (last > index && th.msgs[last].id >= TEL_PENDING_BASE) last--;
+  var limit = 2 * TEL_HISTORY_PAGE;
+  var key = telPeerKey(peer);
+  var upper = th.msgs[last].id + 1;
+  telBgOp('tel_loading_messages', async function () {
+    // Like counters, this optional history read yields to user actions.
+    var ctl = telStatsCtl = telHistCtl = new AbortController();
+    try {
+      var r = await telCallQuiet(telHistoryQuery(peer, { offsetId: upper, limit: limit }), undefined, ctl.signal);
+    } finally {
+      if (telStatsCtl === ctl) telStatsCtl = null;
+      if (telHistCtl === ctl) telHistCtl = null;
+    }
+    if (ctl.signal.aborted || !r || r.cached || telPeerKey(telState.peer) !== key) return;
+    if (r.gone) { telDiscardDialogs([key]); return; }
+    th.albumMetadataChecked = checked || new Set();
+    th.albumMetadataChecked.add(targetID);
+    telDropDeleted(th, r.deleted);
+    telMergeMessages(th, r.messages || [], true);
+    telRender();
+  });
+  return true;
+}
 
 // telPrimeThreadFromCache fills a conversation from what is already on disk.
 // Outside telOp for the same reason as telPrimeFromCache: no tunnel involved.
@@ -1824,6 +1863,9 @@ async function telThreadFetchNew(background) {
   // Cursor from the newest ACKNOWLEDGED id: a placeholder's synthetic id
   // would ask for messages newer than one that does not exist.
   var was = telFetchCursor(th);
+  var recent = th.msgs.filter(function (m) { return m.id <= was; }).slice(-TEL_HISTORY_PAGE);
+  var minId = was;
+  if (!background && recent.some(telNeedsAlbumMetadata)) minId = Math.max(0, recent[0].id - 1);
   var run = async function () {
     telHistCtl = new AbortController();
     // Telegram answers with the NEWEST page above the cursor, so when more
@@ -1832,7 +1874,7 @@ async function telThreadFetchNew(background) {
     var msgs = [], offset = 0, live = true;
     var dropped = 0;
     for (var page = 0; page < TEL_NEW_MAX_PAGES; page++) {
-      var hq = telHistoryQuery(peer, { limit: TEL_HISTORY_PAGE, minId: was, offsetId: offset });
+      var hq = telHistoryQuery(peer, { limit: TEL_HISTORY_PAGE, minId: minId, offsetId: offset });
       // A manual refresh also re-reads the blocklist now, not on its interval.
       if (!background && page === 0) hq += '&fresh=1';
       var r = background ? await telCallQuiet(hq, undefined, telHistCtl.signal)
@@ -1845,7 +1887,7 @@ async function telThreadFetchNew(background) {
       if (r.cached) { live = false; break; }
       if (got.length < TEL_HISTORY_PAGE) break;
       var lowest = got.reduce(function (lo, m) { return Math.min(lo, m.id); }, Infinity);
-      if (!(lowest > was + 1)) break;
+      if (!(lowest > minId + 1)) break;
       offset = lowest;
     }
     // Answered, so "no messages" is now a fact about the thread rather than
@@ -1866,7 +1908,7 @@ async function telThreadFetchNew(background) {
       th.edited = 0;
       telTouchPreview(key, th);
       // Only what the other side sent is news; our own echo is not.
-      var incoming = msgs.filter(function (m) { return !m.out && !m.service; }).length;
+      var incoming = msgs.filter(function (m) { return m.id > was && !m.out && !m.service; }).length;
       // Posts that landed while the conversation was open get the line too.
       // The boundary is where we were before this fetch, so it reads as "from
       // here down is what arrived while you were looking at this".
@@ -1962,20 +2004,41 @@ function telMergeMessages(th, msgs, live) {
     var old = have[m.id];
     if (old) {
       // A new restriction or media identity can arrive without a newer edit timestamp.
-      var restricted = live && ((m.protected && !old.protected) || (m.timed && !old.timed) ||
-        (m.expires && m.expires !== old.expires));
+      // Background updates reach an open chat through the local cache too.
+      // An older cached copy must never extend an existing expiry.
+      var earlierExpiry = m.expires && (!old.expires || m.expires < old.expires);
+      var restricted = (m.protected && !old.protected) || (m.timed && !old.timed) ||
+        earlierExpiry || (live && m.expires && m.expires !== old.expires);
       var replaced = live && m.mediaId && m.mediaId !== old.mediaId &&
         (m.editDate || 0) >= (old.editDate || 0);
       if (restricted) {
         if (m.protected) old.protected = true;
         if (m.timed) old.timed = true;
-        if (m.expires) old.expires = m.expires;
+        if (m.expires && (live || earlierExpiry)) old.expires = m.expires;
+        th.edited = (th.edited || 0) + 1;
+      }
+      if (live && m.mediaId === old.mediaId && m.mediaWidth && m.mediaHeight &&
+          (m.editDate || 0) >= (old.editDate || 0) &&
+          (m.mediaWidth !== old.mediaWidth || m.mediaHeight !== old.mediaHeight)) {
+        old.mediaWidth = m.mediaWidth;
+        old.mediaHeight = m.mediaHeight;
         th.edited = (th.edited || 0) + 1;
       }
       if (m.photoQualities && m.mediaId === old.mediaId && (m.editDate || 0) >= (old.editDate || 0) &&
           (live || !old.photoQualities) && JSON.stringify(m.photoQualities) !== JSON.stringify(old.photoQualities)) {
         old.photoQualities = m.photoQualities;
         th.edited = (th.edited || 0) + 1;
+      }
+      if ((m.editDate || 0) >= (old.editDate || 0) && m.albumId != null && (live || old.albumId == null)) {
+        if (m.albumId !== old.albumId || JSON.stringify(m.slides) !== JSON.stringify(old.slides)) {
+          old.albumId = m.albumId;
+          if (m.slides) {
+            old.slides = m.slides;
+            old.text = m.text;
+            old.entities = m.entities;
+          } else delete old.slides;
+          th.edited = (th.edited || 0) + 1;
+        }
       }
       if (m.replyQuote && !old.replyQuote && (m.editDate || 0) >= (old.editDate || 0)) {
         old.replyQuote = m.replyQuote;
@@ -1997,7 +2060,7 @@ function telMergeMessages(th, msgs, live) {
       // An edit, or Telegram's copy of a message we only knew from our send.
       if (old.sent || replaced || (m.editDate || 0) > (old.editDate || 0)) {
         // Omitted fields on the replacement must not leave the previous attachment visible.
-        ['media', 'mediaId', 'mediaName', 'mediaSize', 'photoQualities'].forEach(function (field) {
+        ['media', 'mediaId', 'mediaName', 'mediaSize', 'mediaWidth', 'mediaHeight', 'photoQualities', 'slides', 'albumId', 'entities'].forEach(function (field) {
           if (!(field in m)) delete old[field];
         });
         var views = old.views, reactions = old.reactions;
@@ -3752,15 +3815,19 @@ function telExpireTick() {
 function telVisibleMessages(th) {
   var q = telSearchFor('thread');
   var now = Date.now() / 1000;
-  return th.msgs.filter(function (m) {
-    if (m.service) return false;
-    // A self-destructing message is gone at its time, whether or not the
-    // delete has arrived yet.
-    if (m.expires && now >= m.expires) return false;
-    if (!q) return true;
-    return (m.text || '').toLowerCase().indexOf(q) >= 0 ||
-      (m.from || '').toLowerCase().indexOf(q) >= 0;
+  var live = th.msgs.filter(function (m) {
+    return !m.service && !(m.expires && now >= m.expires);
   });
+  if (!q) return live;
+  var matches = new Set(), albums = new Set();
+  live.forEach(function (m) {
+    if ((m.text || '').toLowerCase().includes(q) || (m.from || '').toLowerCase().includes(q) ||
+        (m.slides || []).some(function (slide) { return (slide.text || '').toLowerCase().includes(q); })) {
+      matches.add(m.id);
+      if (m.albumId && m.albumId !== '0') albums.add(m.albumId);
+    }
+  });
+  return live.filter(function (m) { return matches.has(m.id) || albums.has(m.albumId); });
 }
 
 // telLinkClick intercepts a tap on a link inside a message, its buttons
@@ -4153,6 +4220,37 @@ function telCanGetAttachment(peer, m) {
 var telAttachments = new Map();
 var telRestoreQueue = Promise.resolve();
 
+function telAttachmentKey(m) {
+  return m.slideId ? m.id + ':' + m.slideId : m.id;
+}
+
+function telAttachmentDOMID(key) {
+  return 'tel-attachment-' + String(key).replace(':', '-');
+}
+
+function telAttachmentKeyOf(card) {
+  var key = card.dataset.telAttachment;
+  return key.includes(':') ? key : Number(key);
+}
+
+function telAttachmentArg(key) {
+  return typeof key === 'number' ? key : "'" + key + "'";
+}
+
+function telSlideMessage(m, slide) {
+  return Object.assign({}, m, slide, { media: 'photo', slideId: slide.mediaId,
+    photoQualities: slide.photoQualities || [] });
+}
+
+function telFindAttachment(key, messages) {
+  var parts = String(key).split(':');
+  var id = Number(parts[0]);
+  var m = messages ? messages.get(id) : telFindMsg(id);
+  if (!m || parts.length === 1) return m;
+  var slide = (m.slides || []).find(function (s) { return s.mediaId === parts[1]; });
+  return slide ? telSlideMessage(m, slide) : null;
+}
+
 function telDropAttachment(id) {
   var entry = telAttachments.get(id);
   if (!entry) return;
@@ -4182,7 +4280,7 @@ function telAttachmentMatches(entry, peer, m) {
 
 function telAttachmentActive(entry) {
   return telAttachments.get(entry.id) === entry &&
-    telAttachmentMatches(entry, telState.peer, telFindMsg(entry.id));
+    telAttachmentMatches(entry, telState.peer, telFindAttachment(entry.id));
 }
 
 function telSyncAttachments(pane) {
@@ -4190,13 +4288,13 @@ function telSyncAttachments(pane) {
   var messages = new Map();
   telThread(telPeerKey(telState.peer)).msgs.forEach(function (m) { messages.set(m.id, m); });
   telAttachments.forEach(function (entry, id) {
-    if (!telAttachmentMatches(entry, telState.peer, messages.get(id))) telDropAttachment(id);
+    if (!telAttachmentMatches(entry, telState.peer, telFindAttachment(id, messages))) telDropAttachment(id);
   });
   pane.querySelectorAll('[data-tel-attachment]').forEach(function (card) {
-    var id = Number(card.dataset.telAttachment);
-    var m = messages.get(id);
+    var id = telAttachmentKeyOf(card);
+    var m = telFindAttachment(id, messages);
     if (telAttachments.has(id) || !telCanGetAttachment(telState.peer, m)) return;
-    var entry = { id: id, peer: telPeerKey(telState.peer), account: telPageAccount,
+    var entry = { id: id, msgId: m.id, slideId: m.slideId, peer: telPeerKey(telState.peer), account: telPageAccount,
       media: m.media, mediaId: m.mediaId, editDate: m.editDate, size: m.mediaSize, filename: m.mediaName, phase: 'checking' };
     var remembered = telThread(entry.peer).photoQuality;
     var choice = remembered && remembered.get(entry.id);
@@ -4219,18 +4317,21 @@ function telSyncAttachments(pane) {
 }
 
 function telAttachmentHTML(m, peer) {
-  var entry = telAttachments.get(m.id);
+  var key = telAttachmentKey(m);
+  var entry = telAttachments.get(key);
   if (!telAttachmentMatches(entry, peer, m)) entry = null;
   var phase = entry ? entry.phase : 'idle';
   var previewKind = phase === 'ready' ? telAttachmentPreviewKind(entry) : '';
+  var sizedPreview = /^(photo|video|gif)$/.test(m.media);
+  var sizeClass = sizedPreview ? ' tel-sized-media' : '';
   var image = previewKind === 'image' || (phase !== 'ready' && m.media === 'photo');
   var loading = phase === 'loading' || phase === 'retrying';
-  var card = '<div id="tel-attachment-' + m.id + '" data-tel-attachment="' + m.id +
+  var card = '<div id="' + telAttachmentDOMID(key) + '" data-tel-attachment="' + key +
     '" class="tel-attachment media-card media-' + (image ? 'image' : 'file') + (m.media === 'sticker' ? ' tel-sticker-card' : '') + (loading ? ' downloading' : '') + '">';
   function button(action, label, glyph, css, content) {
     var title = telAttrQ(telT(label));
     return '<button type="button" class="' + css + '" aria-label="' + title + '" title="' + title +
-      '" onclick="event.stopPropagation();telAttachmentAction(' + m.id + ',\'' + action + '\')">' +
+      '" onclick="event.stopPropagation();telAttachmentAction(' + telAttachmentArg(key) + ',\'' + action + '\')">' +
       (content || icon(glyph)) + '</button>';
   }
   var name = telEsc(telSafeText((entry && entry.name) || m.mediaName || telT('tel_media_' + m.media)));
@@ -4239,8 +4340,8 @@ function telAttachmentHTML(m, peer) {
   var detail = size ? telEsc(telFmtBytes(size)) : '';
   var actions;
   var bar = '';
-  var videoBox = /^(video|videonote)$/.test(m.media);
-  var videoClass = 'tel-inline-player tel-video-preview' + (m.media === 'videonote' ? ' tel-video-note' : '');
+  var videoBox = /^(video|gif|videonote)$/.test(m.media);
+  var videoClass = 'tel-inline-player tel-video-preview' + sizeClass + (m.media === 'videonote' ? ' tel-video-note' : '');
   if (phase === 'ready') {
     actions = '';
     detail = telEsc(telFmtBytes(entry.blob.size));
@@ -4279,7 +4380,7 @@ function telAttachmentHTML(m, peer) {
   } else {
     actions = button('download', 'download', 'download', image ? 'media-action' : 'media-file-btn',
       image ? icon('download') + '<span class="media-meta">' + [name, detail].filter(Boolean).join(' · ') + '</span>' : '');
-    if (!entry.mutating && /^(idle|paused)$/.test(phase) && telPhotoQualities(m).length > 1) {
+    if (!entry.mutating && /^(idle|paused)$/.test(phase) && telCanPickPhotoQuality(m)) {
       actions = '<div class="tel-photo-actions">' + actions +
         button('quality', 'tel_photo_quality', 'settings', 'media-action tel-photo-quality') + '</div>';
     }
@@ -4300,16 +4401,9 @@ function telAttachmentHTML(m, peer) {
       '" src="' + telAttrQ(entry.url) + '" onerror="telAttachmentPreviewFailed(this)">');
     if (loading) preview = '<div class="media-progress-overlay">' + bar +
       '<span class="media-progress-text">' + detail + '</span><div class="media-file-actions">' + actions + '</div></div>';
-    var previewClass = 'media-image-preview';
-    var previewStyle = '';
-    if (m.media === 'photo') {
-      var ratio = m.mediaWidth > 0 && m.mediaHeight > 0 ? m.mediaWidth / m.mediaHeight : 4 / 3;
-      ratio = Math.max(0.5, Math.min(3, ratio));
-      previewClass += ' tel-photo-box';
-      previewStyle = ' style="--tel-photo-ratio:' + ratio.toFixed(3) +
-        ';--tel-photo-width:' + Math.round(Math.min(340, 340 * ratio)) + 'px"';
-    }
-    return card + '<div class="' + previewClass + '"' + previewStyle + '>' + preview + '</div></div>';
+    var previewClass = 'media-image-preview' + (sizedPreview ? ' tel-photo-box' + sizeClass : '');
+    var sizeHint = !loading && phase !== 'ready' && size ? ' data-size="' + telAttrQ(telFmtBytes(size)) + '"' : '';
+    return card + '<div class="' + previewClass + '"' + sizeHint + '>' + preview + '</div></div>';
   }
   return card + '<div class="media-file-icon">' + icon(TEL_MEDIA_ICON[m.media]) + '</div><div class="media-file-info">' +
     '<span class="media-file-name" dir="auto">' + name + '</span><span class="media-file-size" dir="auto">' + detail +
@@ -4332,7 +4426,7 @@ function telAttachmentPreviewKind(entry) {
 
 function telAttachmentPreviewFailed(element) {
   var card = element.closest('[data-tel-attachment]');
-  var entry = card && telAttachments.get(Number(card.dataset.telAttachment));
+  var entry = card && telAttachments.get(telAttachmentKeyOf(card));
   if (!entry || !telAttachmentActive(entry) || element.src !== entry.url) return;
   entry.previewFailed = true;
   telPaintAttachment(entry);
@@ -4354,10 +4448,10 @@ function telAttachmentProgressText(entry) {
 }
 
 function telPaintAttachment(entry) {
-  var card = document.getElementById('tel-attachment-' + entry.id);
+  var card = document.getElementById(telAttachmentDOMID(entry.id));
   if (!card || !telAttachmentActive(entry)) return;
   var saved = telCaptureScroll('telMsgs');
-  card.outerHTML = telAttachmentHTML(telFindMsg(entry.id), telState.peer);
+  card.outerHTML = telAttachmentHTML(telFindAttachment(entry.id), telState.peer);
   if (saved) telRestoreScroll('telMsgs', saved, true, true);
   telPaintProgress();
 }
@@ -4367,6 +4461,10 @@ function telPhotoQualities(m) {
   return m.photoQualities.filter(function (q) {
     return q && /^[a-z]$/.test(q.id) && Number.isSafeInteger(q.size) && q.size > 0;
   });
+}
+
+function telCanPickPhotoQuality(m) {
+  return m && m.media === 'photo' && (!Array.isArray(m.photoQualities) || telPhotoQualities(m).length > 1);
 }
 
 function telPhotoQualityKey(m, quality) {
@@ -4402,18 +4500,49 @@ function telCurrentPhotoQuality(entry, m) {
   return entry.quality ? options.find(function (q) { return q.id === entry.quality; }) : options[0];
 }
 
-function telPhotoQualityMenu(id, host) {
+async function telPhotoQualityMenu(id, host) {
   var entry = telAttachments.get(id);
-  var m = telFindMsg(id);
-  var qualities = telPhotoQualities(m);
+  var m = telFindAttachment(id);
   if (!entry || !telAttachmentActive(entry) || entry.mutating ||
-      !/^(idle|paused|ready)$/.test(entry.phase) || qualities.length < 2) return;
+      !/^(idle|paused|ready)$/.test(entry.phase) || !telCanPickPhotoQuality(m)) return;
+  if (!Array.isArray(m.photoQualities)) {
+    if (entry.loadingPhotoQualities) return;
+    entry.loadingPhotoQualities = true;
+    telCloseSheet();
+    try {
+      var peer = telState.peer;
+      await telWhenIdle();
+      if (!telAttachmentActive(entry) || (host && !host.isConnected)) return;
+      if (!Array.isArray(telFindMsg(id).photoQualities)) {
+        // Older caches predate photo sizes. Read only the requested message.
+        var r = await telOp('tel_loading_messages', function () {
+          telHistCtl = new AbortController();
+          return telCall(telHistoryQuery(peer, { offsetId: id + 1, limit: 1 }), undefined, undefined, telHistCtl.signal);
+        });
+        if (!r || !telAttachmentActive(entry) || (host && !host.isConnected)) return;
+        var fresh = (r.messages || []).find(function (item) { return item.id === id; });
+        if (!fresh) { showToast(telT('tel_err_msg_not_found')); return; }
+        telMergeMessages(telThread(entry.peer), [fresh], !r.cached);
+        telRender();
+      }
+      if (!telAttachmentActive(entry) || document.getElementById('telSheet')) return;
+      m = telFindMsg(id);
+      var control = host && host.querySelector('.tel-lightbox-quality');
+      if (telPhotoQualities(m).length < 2) {
+        if (control) control.remove();
+        showToast(telT('tel_photo_one_quality'));
+        return;
+      }
+      if (control) control.textContent = telPhotoDimensions(telCurrentPhotoQuality(entry, m) || {}) || telT('tel_photo_quality');
+    } finally { entry.loadingPhotoQualities = false; }
+  }
+  var qualities = telPhotoQualities(m);
   var current = entry.phase === 'idle' ? telDefaultPhotoQuality(entry, m) : telCurrentPhotoQuality(entry, m);
   telSheet('<div class="tel-sheet-head">' + telEsc(telT('tel_photo_quality')) + '</div>' + qualities.map(function (q, i) {
     var dimensions = telPhotoDimensions(q);
     var selected = current && q.id === current.id;
     return '<button type="button" class="tel-sheet-item tel-quality-choice' + (selected ? ' tel-sheet-on' : '') +
-      '" aria-pressed="' + !!selected + '" onclick="telChoosePhotoQuality(' + id + ',' + i + ')">' +
+      '" aria-pressed="' + !!selected + '" onclick="telChoosePhotoQuality(' + telAttachmentArg(id) + ',' + i + ')">' +
       icon(selected ? 'success' : 'download') + '<span class="tel-quality-measurements">' +
       (dimensions ? '<bdi>' + telEsc(dimensions) + '</bdi> · ' : '') +
       '<bdi>' + telEsc(telFmtBytes(q.size)) + '</bdi></span></button>';
@@ -4424,7 +4553,7 @@ function telPreparePhotoDownload(entry, m, quality) {
   var chosen = telPhotoQualityKey(m, quality);
   if ((entry.quality || '') === chosen) return entry;
   telDropAttachment(entry.id);
-  var next = { id: entry.id, peer: entry.peer, account: entry.account, media: entry.media,
+  var next = { id: entry.id, msgId: entry.msgId, slideId: entry.slideId, peer: entry.peer, account: entry.account, media: entry.media,
     mediaId: entry.mediaId, editDate: entry.editDate, size: entry.size, filename: entry.filename,
     phase: 'idle', quality: chosen, requestSize: quality.size, explicitPhotoQuality: entry.explicitPhotoQuality };
   telAttachments.set(next.id, next);
@@ -4433,7 +4562,7 @@ function telPreparePhotoDownload(entry, m, quality) {
 
 function telChoosePhotoQuality(id, i) {
   var entry = telAttachments.get(id);
-  var m = telFindMsg(id);
+  var m = telFindAttachment(id);
   var quality = telPhotoQualities(m)[i];
   if (!quality || !entry || !telAttachmentActive(entry) || entry.mutating ||
       !/^(idle|paused|ready)$/.test(entry.phase)) return;
@@ -4441,7 +4570,7 @@ function telChoosePhotoQuality(id, i) {
   var thread = telThread(entry.peer);
   thread.photoQuality = thread.photoQuality || new Map();
   thread.photoQuality.set(id, { mediaId: m.mediaId, quality: quality.id });
-  var body = Object.assign({}, telPhotoPreference, { peer: telState.peer, msgId: id,
+  var body = Object.assign({}, telPhotoPreference, { peer: telState.peer, msgId: m.id, slideId: m.slideId,
     mediaId: m.mediaId, photoQuality: telPhotoQualityKey(m, quality) });
   telPhotoPreferenceWrites = telPhotoPreferenceWrites.then(async function () {
     try {
@@ -4468,8 +4597,8 @@ function telStartAttachmentDownload(entry) {
 
 function telOpenAttachmentImage(entry) {
   var lightbox = showImageLightbox(entry.url, entry.name);
-  var m = telFindMsg(entry.id);
-  if (telPhotoQualities(m).length < 2) return;
+  var m = telFindAttachment(entry.id);
+  if (!telCanPickPhotoQuality(m)) return;
   var control = document.createElement('button');
   control.type = 'button';
   control.className = 'media-lightbox-speed tel-lightbox-quality';
@@ -4489,7 +4618,7 @@ function telAttachmentAction(id, action) {
   } else if (action === 'download' && entry.phase === 'cacheError') {
     telAttachmentRequest(entry, 'statusOnly');
   } else if (action === 'download' && (entry.phase === 'idle' || entry.phase === 'paused')) {
-    var m = telFindMsg(id);
+    var m = telFindAttachment(id);
     var quality = entry.phase === 'paused' ? telCurrentPhotoQuality(entry, m) : telDefaultPhotoQuality(entry, m);
     if (quality) entry = telPreparePhotoDownload(entry, m, quality);
     telStartAttachmentDownload(entry);
@@ -4503,14 +4632,22 @@ function telAttachmentAction(id, action) {
       } else if (kind === 'audio') {
         showMediaPlayer(entry, '[AUDIO]');
       } else if (kind === 'video') {
-        var video = document.querySelector('#tel-attachment-' + id + ' video');
+        var video = document.querySelector('#' + telAttachmentDOMID(id) + ' video');
         if (video) {
           video.pause();
           showMediaPlayer(entry, '[VIDEO]', video);
         }
       }
     }
-    if (action === 'save') triggerDownload(entry.blob, entry.name);
+    if (action === 'save') {
+      // Older Android versions write directly to Downloads using this name.
+      var name = entry.name;
+      if (entry.media === 'photo') {
+        var q = telCurrentPhotoQuality(entry, telFindAttachment(id));
+        if (q) name = name.replace(/\.jpe?g$/i, '-' + q.id + '$&');
+      }
+      triggerDownload(entry.blob, name);
+    }
     if (action === 'share') shareMediaBlob(entry.blob, entry.name);
   }
 }
@@ -4554,6 +4691,7 @@ async function telReadCachedAttachment(entry, body, signal) {
   }
   if (prefix.length !== prefix.total) throw new TypeError('incomplete file');
   if (entry.media === 'photo' && (!prefix.total || prefix.mime !== 'image/jpeg')) throw new Error('invalid photo');
+  if (entry.slideId && entry.slideId !== prefix.mediaId) throw new Error('slide changed');
   if (entry.media === 'sticker' && prefix.mediaId) {
     if (entry.mediaId && entry.mediaId !== prefix.mediaId) throw new Error('sticker changed');
     entry.resolvedMediaId = prefix.mediaId;
@@ -4576,7 +4714,7 @@ async function telAttachmentRequest(entry, mode) {
   if (entry.controller) entry.controller.abort();
   var ctl = entry.controller = new AbortController();
   function active() { return !ctl.signal.aborted && telAttachmentActive(entry); }
-  var body = {peer: telState.peer, msgId: entry.id};
+  var body = {peer: telState.peer, msgId: entry.msgId || entry.id, slideId: entry.slideId};
   var restorePhoto = mode === 'statusOnly' && entry.restorePhoto;
   if (entry.quality) body.photoQuality = entry.quality;
   var previousPhase = entry.phase, previousStage = entry.stage, previousReceived = entry.received, previousTotal = entry.total;
@@ -4618,7 +4756,7 @@ async function telAttachmentRequest(entry, mode) {
     if (restorePhoto && typeof job.photoQuality === 'string') {
       entry.quality = body.photoQuality = job.photoQuality;
       entry.explicitPhotoQuality = !!job.explicitPhotoQuality;
-      var selected = telCurrentPhotoQuality(entry, telFindMsg(entry.id));
+      var selected = telCurrentPhotoQuality(entry, telFindAttachment(entry.id));
       entry.requestSize = selected ? selected.size : job.total;
     }
     if (entry.awaitingStart && job.state === 'idle') showToast(telT('media_failed'));
@@ -4819,9 +4957,9 @@ function telBlockOpen(e, opened) {
 // Revealed spoilers and opened quotes are remembered per message, so a redraw
 // -- every refresh, every poll -- does not hide them again.
 function telOpenedKey(el) {
-  var msg = el && el.closest ? el.closest('.tel-msg') : null;
+  var msg = el && el.closest ? el.closest('.tel-msg, [data-caption-mid]') : null;
   if (!msg || !telState.peer) return '';
-  return telPeerKey(telState.peer) + ':' + msg.getAttribute('data-mid');
+  return telPeerKey(telState.peer) + ':' + (msg.getAttribute('data-mid') || msg.getAttribute('data-caption-mid'));
 }
 
 function telOpened(peer, m) {
@@ -4839,7 +4977,7 @@ function telMarkOpened(el, what, on) {
 // Like Telegram, one tap shows every spoiler in the message.
 function telRevealSpoiler(el) {
   telMarkOpened(el, 'spoiler', true);
-  var msg = el.closest('.tel-msg') || el;
+  var msg = el.closest('.tel-msg, [data-caption-mid]') || el;
   msg.querySelectorAll('.tel-spoiler').forEach(function (s) { s.classList.add('shown'); });
 }
 window.telRevealSpoiler = telRevealSpoiler;
@@ -4849,7 +4987,7 @@ function telToggleQuote(ev, el) {
   if (ev && ev.target && ev.target.closest && ev.target.closest('a')) return;
   var open = el.classList.contains('tel-quote-collapsed');
   telMarkOpened(el, 'quote', open);
-  var msg = el.closest('.tel-msg') || el;
+  var msg = el.closest('.tel-msg, [data-caption-mid]') || el;
   msg.querySelectorAll('.tel-quote-exp').forEach(function (q) { q.classList.toggle('tel-quote-collapsed', !open); });
 }
 window.telToggleQuote = telToggleQuote;
@@ -4906,6 +5044,116 @@ function telTickHTML(m, readOutbox) {
     return '<span class="tel-tick tel-tick-read">' + icon('tickDouble') + '</span>';
   }
   return '<span class="tel-tick">' + icon('tickSingle') + '</span>';
+}
+
+function telNeedsAlbumMetadata(m) {
+  return m.albumId == null && !m.pending && !m.sent && !m.service &&
+    (/^(photo|video|gif|file|audio)$/.test(m.media) || (!m.text && !m.media));
+}
+
+function telAlbumRows(messages) {
+  var grouped = new Map();
+  messages.forEach(function (m) {
+    if (!m.albumId || m.albumId === '0') return;
+    if (!grouped.has(m.albumId)) grouped.set(m.albumId, []);
+    grouped.get(m.albumId).push(m);
+  });
+  var rows = [];
+  messages.forEach(function (m) {
+    var group = grouped.get(m.albumId);
+    if (!group || group.length === 1) {
+      rows.push({ message: m });
+      return;
+    }
+    if (m !== group[0]) return;
+    var photos = group.every(function (item) { return /^(photo|video|gif)$/.test(item.media); });
+    var captions = group.filter(function (item) { return item.text && item.text.trim(); });
+    var shared = captions.length === 1 ? captions[0] : null;
+    // Keep distinct per-file captions and replies attached to their own rows.
+    var grid = photos && captions.length <= 1 && group.every(function (item) {
+      return !item.slides && item.out === m.out && item.fromId === m.fromId &&
+        item.fwd === m.fwd && item.forwarded === m.forwarded &&
+        (!item.replyTo || item.replyTo === m.replyTo) && (!item.replyQuote || item.replyQuote === m.replyQuote);
+    });
+    group.forEach(function (item, index) {
+      rows.push({ message: item, group: group, grid: grid, first: index === 0, last: index === group.length - 1, caption: shared });
+    });
+  });
+  return rows;
+}
+
+function telMessageMeta(m, readOutbox) {
+  return '<span class="tel-msg-meta">' + telStatsHTML(m) + telEditedHTML(m) + '<span class="tel-msg-time">' +
+    telEsc(telFmtTime(m.date)) + '</span>' + telTickHTML(m, readOutbox) + '</span>';
+}
+
+function telAlbumFooter(row, peer, readOutbox) {
+  var owner = row.caption || row.group[0];
+  var html = '<div class="tel-caption tel-album-caption" dir="auto" data-caption-mid="' + owner.id +
+    '" onclick="telMsgTap(event,' + (owner.id | 0) + ')">';
+  if (row.caption) {
+    html += '<span class="tel-msg-text">' + telFormatText(owner.text, owner.entities, telOpened(peer, owner)) + '</span>';
+  }
+  row.group.forEach(function (item) {
+    html += telReactionsHTML(item) + telButtonsHTML(item);
+  });
+  return html + telMessageMeta(owner, readOutbox) + '</div>';
+}
+
+function telSlideIndex(th, m) {
+  return Math.min(th.slideIndex && th.slideIndex.get(m.id) || 0, m.slides.length - 1);
+}
+
+function telSlideControls(m, index) {
+  var dir = telUIDir();
+  var rtl = dir === 'rtl';
+  var prev = telAttrQ(telT('tel_slide_previous'));
+  var next = telAttrQ(telT('tel_slide_next'));
+  return '<div class="tel-slide-controls" dir="' + dir + '">' +
+    '<button type="button" aria-label="' + prev + '" onclick="telStepSlide(this,-1)"' +
+    (index === 0 ? ' disabled' : '') + '><span dir="ltr" aria-hidden="true">' + (rtl ? '›' : '‹') + '</span></button>' +
+    '<span dir="ltr" aria-live="polite">' + (index + 1) + ' / ' + m.slides.length + '</span>' +
+    '<button type="button" aria-label="' + next + '" onclick="telStepSlide(this,1)"' +
+    (index === m.slides.length - 1 ? ' disabled' : '') + '><span dir="ltr" aria-hidden="true">' + (rtl ? '‹' : '›') + '</span></button></div>';
+}
+
+function telStepSlide(control, step) {
+  var row = control.closest('.tel-msg[data-slideshow]');
+  var peer = telState.peer;
+  var m = row && peer && telFindMsg(Number(row.dataset.mid));
+  if (!m || !m.slides || m.slides.length < 2) return;
+  var th = telThread(telPeerKey(peer));
+  var index = telSlideIndex(th, m) + step;
+  if (index < 0 || index >= m.slides.length) return;
+  th.slideIndex = th.slideIndex || new Map();
+  th.slideIndex.set(m.id, index);
+  var focusWasOnControl = document.activeElement === control;
+  telRender();
+  if (focusWasOnControl) {
+    var buttons = document.querySelectorAll('.tel-msg[data-mid="' + m.id + '"] .tel-slide-controls button');
+    var button = buttons[step < 0 ? 0 : 1];
+    if (button && button.disabled) button = buttons[step < 0 ? 1 : 0];
+    if (button) button.focus({ preventScroll: true });
+  }
+}
+
+function telSlideTouchStart(event) {
+  var point = event.touches.length === 1 && event.touches[0];
+  if (event.target.closest('.tel-attachment') && point) {
+    event.currentTarget.slideTouch = { x: point.clientX, y: point.clientY };
+  }
+}
+
+function telSlideTouchEnd(event) {
+  var row = event.currentTarget;
+  var start = row.slideTouch;
+  row.slideTouch = null;
+  if (!start || !event.changedTouches.length) return;
+  var point = event.changedTouches[0];
+  var dx = point.clientX - start.x, dy = point.clientY - start.y;
+  if (Math.abs(dx) < 40 || Math.abs(dx) < 1.5 * Math.abs(dy)) return;
+  event.preventDefault();
+  telStepSlide(row, (dx < 0) === (telUIDir() === 'ltr') ? 1 : -1);
 }
 
 function telRenderPane() {
@@ -4974,53 +5222,72 @@ function telRenderPane() {
   // belongs to the conversation's order, and filtered results are not it.
   var sepAfter = telSearchFor('thread') ? 0 : telSepFor(telPeerKey(peer));
   var sepDrawn = false;
-  shown.forEach(function (m) {
+  telAlbumRows(shown).forEach(function (row) {
+    var m = row.message;
+    var slides = m.slides && m.slides.length;
+    var index = slides ? telSlideIndex(th, m) : 0;
+    var attachment = slides ? telSlideMessage(m, m.slides[index]) : m;
+    var first = !row.group || row.first;
+    var newest = row.group ? row.group[row.group.length - 1].id : m.id;
     // Our own message is never "new to you", so it cannot open the run --
     // sending a reply and coming back would otherwise put the line under it.
-    if (sepAfter && !sepDrawn && !m.out && m.id > sepAfter) {
+    if (sepAfter && !sepDrawn && first && !m.out && newest > sepAfter) {
       html += '<div class="tel-new-sep" id="telNewSep"><span dir="auto">' +
         telEsc(telT('new_messages')) + '</span></div>';
       sepDrawn = true;
     }
     var dateStr = telFmtDate(m.date);
-    if (dateStr && dateStr !== lastDate) {
+    if (first && dateStr && dateStr !== lastDate) {
       html += '<div class="tel-date-sep"><span dir="auto">' + telEsc(dateStr) + '</span></div>';
       lastDate = dateStr;
       lastFrom = '';
     }
+    var header = '';
+    if (showFrom && !m.out && m.from && m.from !== lastFrom) {
+      header = '<span class="tel-msg-from" dir="auto">' + telEsc(m.from) + '</span>';
+    }
+    lastFrom = m.out ? '' : (m.from || '');
+    if (!row.grid || first) header += telFwdHTML(m) + telReplyHTML(m, th);
+    if (row.first) {
+      html += '<div class="tel-album-group ' + (m.out ? 'out' : 'in') + '">';
+      if (row.grid && header) html += '<div class="tel-album-header">' + header + '</div>';
+      html += '<div class="' + (row.grid ? 'tel-album-grid' : 'tel-album-files') + '">';
+    }
     var mediaStyle = '';
-    if ((m.media === 'video' || m.media === 'gif') && Number.isSafeInteger(m.mediaWidth) &&
-        Number.isSafeInteger(m.mediaHeight) && m.mediaWidth > 0 && m.mediaHeight > 0) {
-      var aspect = Math.max(0.4, Math.min(3, m.mediaWidth / m.mediaHeight));
-      mediaStyle = ' style="--tel-aspect:' + aspect + ';--tel-width:' + Math.min(324, 420 * aspect) + 'px"';
+    if (/^(photo|video|gif)$/.test(attachment.media)) {
+      var photo = attachment.media === 'photo';
+      var sizing = slides ? m.slides[0] : attachment;
+      var aspect = Number.isSafeInteger(sizing.mediaWidth) && Number.isSafeInteger(sizing.mediaHeight) &&
+        sizing.mediaWidth > 0 && sizing.mediaHeight > 0 ? sizing.mediaWidth / sizing.mediaHeight : (photo ? 4 / 3 : 16 / 9);
+      mediaStyle = ' style="--tel-aspect:' + aspect + (photo ? ';--tel-preview-height:340px;--tel-preview-min-height:56px' : '') + '"';
     }
     html += '<div class="tel-msg ' + (m.out ? 'out' : 'in') +
       (m.failed ? ' failed' : '') + '" dir="auto" data-mid="' + (m.id | 0) + '"' + mediaStyle +
+      (slides > 1 ? ' data-slideshow ontouchstart="telSlideTouchStart(event)" ontouchend="telSlideTouchEnd(event)"' : '') +
       (m.failed ? ' onclick="telRetrySend(' + m.id + ')" title="' +
         telAttrQ(telT('tel_retry')) + '"' :
         (!m.pending && !m.service ? ' onclick="telMsgTap(event,' + (m.id | 0) + ')"' : '')) + '>';
-    // Consecutive messages from one person are named once, like Telegram.
-    if (showFrom && !m.out && m.from && m.from !== lastFrom) {
-      html += '<span class="tel-msg-from" dir="auto">' + telEsc(m.from) + '</span>';
-    }
-    lastFrom = m.out ? '' : (m.from || '');
-    html += telFwdHTML(m) + telReplyHTML(m, th);
-    var media = telMediaHTML(m, peer);
+    if (!row.grid) html += header;
+    var media = telMediaHTML(attachment, peer);
     if (media) html += media;
-    var caption = media && m.text && m.text.trim() && telCanGetAttachment(peer, m);
+    if (slides > 1) html += telSlideControls(m, index);
+    var text = row.caption ? '' : m.text;
+    var slideText = slides && m.slides[index].text;
+    var caption = media && (text && text.trim() || slideText) && (slides || telCanGetAttachment(peer, m));
     if (caption) html += '<div class="tel-caption">';
-    if (m.text) {
+    if (slideText) html += '<span class="tel-msg-text">' + telFormatText(slideText, m.slides[index].entities, telOpened(peer, m)) + '</span>';
+    if (text) {
       // linkify() is the feed's: markdown links, bare URLs with Persian
       // trailing punctuation trimmed, and @mentions. It escapes everything
       // else itself and only matches http(s), so no scheme can sneak through.
       html += '<span class="tel-msg-text">' + telFormatText(m.text, m.entities, telOpened(peer, m)) + '</span>';
     }
-    html += telReactionsHTML(m) + telButtonsHTML(m) +
-      '<span class="tel-msg-meta">' + telStatsHTML(m) + telEditedHTML(m) + '<span class="tel-msg-time">' +
-      telEsc(telFmtTime(m.date)) + '</span>' + telTickHTML(m, readOutbox) + '</span>' + (caption ? '</div>' : '') +
-      (!m.pending && !m.failed && !m.service && telHasMsgMenu(peer, m) ? '<button class="tel-msg-more" onclick="event.stopPropagation();telMsgMenu(' +
+    if (!row.group) html += telReactionsHTML(m) + telButtonsHTML(m) + telMessageMeta(m, readOutbox);
+    if (caption) html += '</div>';
+    html += (!m.pending && !m.failed && !m.service && telHasMsgMenu(peer, m) ? '<button class="tel-msg-more" onclick="event.stopPropagation();telMsgMenu(' +
         (m.id | 0) + ')" aria-label="' + telAttrQ(telT('tel_msg_menu')) + '" title="' + telAttrQ(telT('tel_msg_menu')) + '">' +
         icon('more') + '</button>' : '') + '</div>';
+    if (row.last) html += '</div>' + telAlbumFooter(row, peer, readOutbox) + '</div>';
   });
   if (!telSearchFor('thread')) {
     telPendingUploads.forEach(function (upload) {
@@ -5145,14 +5412,21 @@ function telMsgMenu(id) {
   // Content protection forbids both copying and forwarding, as in Telegram.
   var open = !telProtected(peer, m);
   if (m.text && open) items += telSheetItem('copy', telT('copy'), 'telCopyMsg(' + (id | 0) + ')');
-  var attachment = telAttachments.get(id);
-  if (attachment && attachment.phase === 'ready' && !attachment.mutating &&
-      telAttachmentMatches(attachment, peer, m) && telPhotoQualities(m).length > 1) {
-    items += telSheetItem('download', telT('tel_photo_quality'), 'telPhotoQualityMenu(' + id + ')');
+  var attachmentMessage = m;
+  var mediaKey = id;
+  if (m.slides && m.slides.length) {
+    var th = telThread(telPeerKey(peer));
+    attachmentMessage = telSlideMessage(m, m.slides[telSlideIndex(th, m)]);
+    mediaKey = telAttachmentKey(attachmentMessage);
   }
-  if (attachment && attachment.phase === 'ready' && telAttachmentMatches(attachment, peer, m)) {
-    items += telSheetItem('share', telT('media_share'), "telCloseSheet();telAttachmentAction(" + (id | 0) + ",'share')");
-    items += telSheetItem('save', telT('media_save'), "telCloseSheet();telAttachmentAction(" + (id | 0) + ",'save')");
+  var attachment = telAttachments.get(mediaKey);
+  if (attachment && attachment.phase === 'ready' && !attachment.mutating &&
+      telAttachmentMatches(attachment, peer, attachmentMessage) && telCanPickPhotoQuality(attachmentMessage)) {
+    items += telSheetItem('download', telT('tel_photo_quality'), 'telPhotoQualityMenu(' + telAttachmentArg(mediaKey) + ')');
+  }
+  if (attachment && attachment.phase === 'ready' && telAttachmentMatches(attachment, peer, attachmentMessage)) {
+    items += telSheetItem('share', telT('media_share'), "telCloseSheet();telAttachmentAction(" + telAttachmentArg(mediaKey) + ",'share')");
+    items += telSheetItem('save', telT('media_save'), "telCloseSheet();telAttachmentAction(" + telAttachmentArg(mediaKey) + ",'save')");
   }
   if (open) items += telSheetItem('forward', telT('tel_forward'), 'telStartForward(' + (id | 0) + ')');
   if (m.out && m.text && !peer.readOnly) items += telSheetItem('pencil', telT('tel_edit'), 'telStartEdit(' + (id | 0) + ')');

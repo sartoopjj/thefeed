@@ -1,9 +1,11 @@
 package tgbridge
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/gotd/td/telegram/thumbnail"
 	"github.com/gotd/td/tg"
-	"strings"
 )
 
 // PeerKind is what a dialog is; the UI lists each kind separately.
@@ -111,10 +113,12 @@ type Message struct {
 	Media          string         `json:"media,omitempty"`
 	MediaName      string         `json:"mediaName,omitempty"`
 	MediaSize      int64          `json:"mediaSize,omitempty"`
-	PhotoQualities []PhotoQuality `json:"photoQualities,omitempty"`
+	PhotoQualities []PhotoQuality `json:"photoQualities,omitzero"`
 	MediaWidth     int            `json:"mediaWidth,omitempty"`
 	MediaHeight    int            `json:"mediaHeight,omitempty"`
 	MediaID        int64          `json:"mediaId,string,omitempty"`
+	AlbumID        string         `json:"albumId,omitempty"` // "0" means Telegram confirmed this is not a grouped album.
+	Slides         []PhotoSlide   `json:"slides,omitempty"`
 	// Buttons are a bot's inline keyboard, listed but not pressed.
 	Buttons []Button `json:"buttons,omitempty"`
 	// ReplyTo is the message this one answers, and ReplyQuote the part of it
@@ -550,10 +554,14 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 		out.Media, out.MediaName, out.MediaSize = mediaOf(media)
 		out.MediaID = attachmentMediaID(media)
 		if photo, ok := media.(*tg.MessageMediaPhoto); ok {
+			// A missing field in the local history belongs to an older cache.
+			out.PhotoQualities = []PhotoQuality{}
 			if p, ok := photo.Photo.(*tg.Photo); ok {
 				out.MediaWidth, out.MediaHeight = photoDimensions(p)
 				if messageFile(msg) != nil {
-					out.PhotoQualities = photoQualities(p)
+					if qualities := photoQualities(p); len(qualities) > 0 {
+						out.PhotoQualities = qualities
+					}
 				}
 			}
 		}
@@ -565,6 +573,9 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 						out.MediaWidth, out.MediaHeight = v.W, v.H
 						break
 					}
+					if img, ok := attr.(*tg.DocumentAttributeImageSize); ok && out.Media == MediaGIF && img.W > 0 && img.H > 0 {
+						out.MediaWidth, out.MediaHeight = img.W, img.H
+					}
 				}
 			}
 		}
@@ -573,6 +584,40 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 			if expired {
 				out.Media, out.MediaName, out.MediaSize = expiredKind(media), "", 0
 			}
+		}
+	}
+	if id, ok := msg.GetGroupedID(); ok {
+		out.AlbumID = strconv.FormatInt(id, 10)
+	} else if out.Media != "" || out.Text == "" {
+		out.AlbumID = "0"
+	}
+	out.Entities = entitiesOf(msg.Entities)
+	if slides, rich := richSlideshow(msg); len(slides) > 0 {
+		if out.AlbumID == "" {
+			out.AlbumID = "0"
+		}
+		if out.Text == "" {
+			var text slideshowText
+			for _, block := range rich.Blocks {
+				switch b := block.(type) {
+				case *tg.PageBlockSlideshow:
+					text.caption(b.Caption)
+				case interface{ GetText() tg.RichTextClass }:
+					text.appendBlock(b.GetText())
+				}
+			}
+			out.Text, out.Entities = text.String(), text.entities
+		}
+		for _, s := range slides {
+			p := s.photo
+			w, h := photoDimensions(p)
+			_, size := photoVariant(p)
+			var caption slideshowText
+			caption.caption(s.caption)
+			out.Slides = append(out.Slides, PhotoSlide{
+				MediaID: p.ID, MediaWidth: w, MediaHeight: h, MediaSize: size,
+				PhotoQualities: photoQualities(p), Text: caption.String(), Entities: caption.entities,
+			})
 		}
 	}
 	if markup, has := msg.GetReplyMarkup(); has {
@@ -588,7 +633,6 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 		out.Expires = msg.Date + ttl
 	}
 	out.Reactions = reactionsOf(msg)
-	out.Entities = entitiesOf(msg.Entities)
 	if h, ok := msg.GetReplyTo(); ok {
 		if hdr, ok := h.(*tg.MessageReplyHeader); ok {
 			out.ReplyTo, _ = hdr.GetReplyToMsgID()

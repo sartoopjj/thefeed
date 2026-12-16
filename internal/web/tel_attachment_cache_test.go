@@ -723,3 +723,103 @@ func TestTelegramPhotoQualityUsesSeparateCacheEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestTelegramSlideshowCacheUsesPhotoIdentity(t *testing.T) {
+	s := newTelTestServer(t)
+	c := s.tel.store()
+	p := attachmentPeer
+	row := tgbridge.Message{ID: 4, Slides: []tgbridge.PhotoSlide{{MediaID: 71, MediaSize: 1}, {MediaID: 72, MediaSize: 1}}}
+	c.MergeThread(telCacheKey(p), []tgbridge.Message{row})
+	for _, id := range []int64{71, 72} {
+		e, _, err := c.attachmentRequest(p, row.ID, false, telAttachmentVariant{slide: id})
+		if err != nil || e == nil {
+			t.Fatalf("reserve slide %d: %v", id, err)
+		}
+		writer := c.stageAttachment(e, &tgbridge.Attachment{MediaID: id, Size: 1, MIME: "image/jpeg"})
+		if writer == nil {
+			t.Fatalf("stage slide %d", id)
+		}
+		if _, err := writer.Write([]byte{byte(id)}); err != nil {
+			t.Fatal(err)
+		}
+		c.finishAttachment(e, writer, true)
+	}
+	check := func(id int64, available bool) {
+		t.Helper()
+		_, hit, err := c.attachmentRequest(p, row.ID, true, telAttachmentVariant{slide: id})
+		if !available && hit == nil {
+			return
+		}
+		if hit == nil || err != nil || !available {
+			t.Fatalf("slide %d cache availability = %v, %v", id, hit != nil, err)
+		}
+		defer hit.Close()
+		data, err := io.ReadAll(hit.reader)
+		if err != nil || !bytes.Equal(data, []byte{byte(id)}) {
+			t.Fatalf("slide %d read another slide's data: %v, %v", id, data, err)
+		}
+	}
+	check(71, true)
+	check(72, true)
+	row.Slides = row.Slides[1:]
+	c.MergeThread(telCacheKey(p), []tgbridge.Message{row})
+	check(71, false)
+	check(72, true)
+	row.Protected = true
+	c.MergeThread(telCacheKey(p), []tgbridge.Message{row})
+	check(72, false)
+}
+
+func TestSlideshowBeyondHistoryLimit(t *testing.T) {
+	c := newTelTestServer(t).tel.store()
+	p := attachmentPeer
+	key := telCacheKey(p)
+	newer := make([]tgbridge.Message, telCacheMaxPerThread)
+	for i := range newer {
+		newer[i].ID = 10 + i
+	}
+	c.MergeThread(key, newer)
+	row := tgbridge.Message{ID: 4, Slides: []tgbridge.PhotoSlide{{MediaID: 71, MediaSize: 1}}}
+	c.MergeThread(key, []tgbridge.Message{row})
+	v := telAttachmentVariant{slide: 71}
+	e, _, err := c.attachmentRequest(p, row.ID, false, v)
+	if err != nil || e == nil {
+		t.Fatalf("older page cannot start a slide download: %v", err)
+	}
+	w := c.stageAttachment(e, &tgbridge.Attachment{MediaID: 71, Size: 1, MIME: "image/jpeg"})
+	if w == nil {
+		t.Fatal("older slide was rejected after bridge validation")
+	}
+	if _, err := w.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	c.finishAttachment(e, w, true)
+	if _, hit, err := c.attachmentRequest(p, row.ID, true, v); hit == nil || err != nil {
+		t.Fatalf("missing older slide: %v", err)
+	} else {
+		hit.Close()
+	}
+	row.Slides = nil
+	c.MergeThread(key, []tgbridge.Message{row})
+	if _, _, ready := c.attachmentProgress(p, row.ID, v); ready {
+		t.Fatal("removed slide still available beyond the history limit")
+	}
+}
+
+func TestThreadCacheDoesNotSplitLeadingAlbum(t *testing.T) {
+	c := newTelTestServer(t).tel.store()
+	key := telCacheKey(attachmentPeer)
+	msgs := make([]tgbridge.Message, telCacheMaxPerThread+1)
+	for i := range msgs {
+		msgs[i].ID = i + 1
+		msgs[i].AlbumID = "0"
+	}
+	for i := 0; i < 3; i++ {
+		msgs[i].AlbumID = "-9007199254740993"
+	}
+	c.MergeThread(key, msgs)
+	got := c.Thread(key)
+	if len(got) != len(msgs)-3 || got[0].ID != 4 {
+		t.Fatalf("cached a partial album at the history boundary: %d rows", len(got))
+	}
+}

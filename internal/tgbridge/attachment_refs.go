@@ -12,8 +12,13 @@ type attachmentRefs struct {
 	channelPTS     int
 	peerKey        string
 	allowed        bool
-	files          map[int]*Attachment
+	files          map[attachmentRefKey]*Attachment
 	historyStarted time.Time
+}
+
+type attachmentRefKey struct {
+	msg   int
+	slide int64
 }
 
 func sameAttachmentCursor(a, b UpdateState) bool {
@@ -60,16 +65,25 @@ func (b *Bridge) rememberAttachmentRefs(api *tg.Client, cursor UpdateState, gene
 			allowed = true
 		}
 	}
-	files := make(map[int]*Attachment)
+	files := make(map[attachmentRefKey]*Attachment)
+	remember := func(key attachmentRefKey, a *Attachment) {
+		if a != nil {
+			loc, ok := a.location.(interface{ GetFileReference() []byte })
+			if ok && len(loc.GetFileReference()) > 0 {
+				files[key] = a
+			}
+		}
+	}
 	for _, raw := range list.GetMessages() {
 		m, ok := raw.(*tg.Message)
 		if !ok || peerKey(m.PeerID) != key {
 			continue
 		}
-		if a := messageFile(m); a != nil {
-			loc, ok := a.location.(interface{ GetFileReference() []byte })
-			if ok && len(loc.GetFileReference()) > 0 {
-				files[m.ID] = a
+		remember(attachmentRefKey{msg: m.ID}, messageFile(m))
+		if attachmentMessageAllowed(m) {
+			slides, _ := richSlideshow(m)
+			for _, slide := range slides {
+				remember(attachmentRefKey{msg: m.ID, slide: slide.photo.ID}, photoFile(slide.photo, m.EditDate))
 			}
 		}
 	}
@@ -104,14 +118,14 @@ func (b *Bridge) rememberAttachmentRefs(api *tg.Client, cursor UpdateState, gene
 	b.attachmentRefs = attachmentRefs{cursor: cursor, channelPTS: channelPTS, peerKey: key, allowed: allowed, files: files, historyStarted: started}
 }
 
-func (b *Bridge) cachedAttachmentRef(api *tg.Client, peer Peer, id int) *Attachment {
+func (b *Bridge) cachedAttachmentRef(api *tg.Client, peer Peer, key attachmentRefKey) *Attachment {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	refs := &b.attachmentRefs
 	if b.api != api || peer.Protected || !refs.allowed || mappedPeerKey(peer) != refs.peerKey {
 		return nil
 	}
-	return refs.files[id]
+	return refs.files[key]
 }
 
 func (b *Bridge) applyAttachmentPolicy(api *tg.Client, peer Peer, policyStarted time.Time, allowed bool) {
@@ -129,11 +143,11 @@ func (b *Bridge) applyAttachmentPolicy(api *tg.Client, peer Peer, policyStarted 
 	}
 }
 
-func (b *Bridge) forgetAttachmentRef(api *tg.Client, id int, file *Attachment) {
+func (b *Bridge) forgetAttachmentRef(api *tg.Client, key attachmentRefKey, file *Attachment) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.api == api && b.attachmentRefs.files[id] == file {
-		delete(b.attachmentRefs.files, id)
+	if b.api == api && b.attachmentRefs.files[key] == file {
+		delete(b.attachmentRefs.files, key)
 	}
 }
 

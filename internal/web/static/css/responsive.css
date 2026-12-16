@@ -81,11 +81,11 @@
         transform: translateX(100%)
       }
 
-      .app.chat-open .sidebar {
+      :is(.app.chat-open, html.tel-thread .app) .sidebar {
         transform: translateX(-100%)
       }
 
-      .app.chat-open .chat-area {
+      :is(.app.chat-open, html.tel-thread .app) .chat-area {
         transform: translateX(0)
       }
 

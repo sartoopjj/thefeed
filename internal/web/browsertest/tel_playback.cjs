@@ -41,15 +41,15 @@ module.exports = async function exercisePlayback(page, mobile) {
   await box.waitFor({ state: 'detached' });
 
   const clip = await fs.readFile(path.join(__dirname, 'playback.webm'));
-  const media = {61: 'video', 62: 'gif', 63: 'videonote', 64: 'voice', 65: 'file', 66: 'file'};
+  const media = {61: 'video', 62: 'gif', 63: 'videonote', 64: 'voice', 65: 'file', 66: 'file', 67: 'gif', 68: 'sticker'};
   const route = async r => {
     const {msgId, statusOnly, cachedOnly} = r.request().postDataJSON();
     if (!media[msgId]) return r.fallback();
     if (statusOnly) return r.fulfill({ json: { state: 'ready', received: 0, total: 0 } });
     assert.ok(cachedOnly);
-    const mime = msgId === 64 ? 'audio/wav' : msgId === 65 ? 'text/html' : msgId === 66 ? 'image/gif' : 'video/webm';
+    const mime = msgId === 64 ? 'audio/wav' : msgId === 65 ? 'text/html' : [66, 67].includes(msgId) ? 'image/gif' : 'video/webm';
     let body = clip;
-    if (msgId === 66) body = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
+    if ([66, 67].includes(msgId)) body = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
     if (msgId === 64) {
       body = Buffer.alloc(8044, 128);
       Buffer.from('52494646641f000057415645666d74201000000001000100401f0000401f00000100080064617461401f0000', 'hex').copy(body);
@@ -60,10 +60,39 @@ module.exports = async function exercisePlayback(page, mobile) {
   try {
     await page.evaluate(media => {
       const thread = telThread(telPeerKey(telState.peer));
-      for (const [id, kind] of Object.entries(media)) thread.msgs.push({ id: Number(id), media: kind, mediaWidth: 9, mediaHeight: 16, text: [62, 65].includes(Number(id)) ? 'Caption' : '' });
+      for (const [key, kind] of Object.entries(media)) {
+        const id = Number(key);
+        thread.msgs.push({ id, media: kind, mediaWidth: id === 67 ? 1 : 9, mediaHeight: id === 67 ? 1 : 16,
+          text: [62, 63, 65, 67].includes(id) ? 'Caption' : '' });
+      }
       telRender();
     }, media);
     await page.waitForFunction(() => document.querySelector('#tel-attachment-66 img')?.naturalWidth === 1);
+    await page.locator('#tel-attachment-68 tel-sticker').waitFor({state:'attached'});
+    for (const id of [61, 62, 63, 67, 68]) {
+      const {downloaded, downloading, textInset} = await page.locator('#tel-attachment-' + id).evaluate((card, id) => {
+        const bubble = card.closest('.tel-msg');
+        const layout = () => {
+          const box = bubble.querySelector('.tel-attachment').firstElementChild;
+          return [box.offsetWidth, box.offsetHeight, bubble.querySelector('.tel-caption')?.offsetWidth ?? box.offsetWidth];
+        };
+        const downloaded = layout();
+        const entry = telAttachments.get(id);
+        entry.phase = 'loading';
+        telPaintAttachment(entry);
+        const downloading = layout();
+        const placeholder = bubble.querySelector('.tel-video-placeholder');
+        const bounds = placeholder?.getBoundingClientRect();
+        const progress = placeholder?.querySelector('.media-progress-text').getBoundingClientRect();
+        const textInset = bounds && Math.min(progress.left - bounds.left, bounds.right - progress.right);
+        entry.phase = 'ready';
+        telPaintAttachment(entry);
+        return {downloaded, downloading, textInset};
+      }, id);
+      assert.equal(downloaded[0], downloaded[2], 'preview and caption match for attachment ' + id);
+      assert.deepEqual(downloading, downloaded, `attachment ${id} changes from ${downloading} to ${downloaded}`);
+      if (textInset !== undefined) assert.ok(textInset >= 10, 'progress text stays inside the preview');
+    }
     await page.locator('.tel-msg[data-mid="65"] .tel-msg-more').click();
     await page.locator('#telSheet').getByRole('button', {name:'Save',exact:true}).waitFor();
     await page.locator('#telSheet').getByRole('button', {name:'Cancel',exact:true}).click();
@@ -72,7 +101,7 @@ module.exports = async function exercisePlayback(page, mobile) {
     assert.ok(await video.evaluate(el => {
       const bubble = el.closest('.tel-msg'), rect = bubble.getBoundingClientRect();
       const bounds = el.getBoundingClientRect();
-      return getComputedStyle(el).objectFit === 'cover' && Math.abs(rect.width / rect.height - 9/16) < 0.01 && Math.abs(bounds.width - rect.width) < 1 && Math.abs(bounds.height - rect.height) < 1 &&
+      return getComputedStyle(el).objectFit === 'contain' && Math.abs(rect.width / rect.height - 9/16) < 0.01 && Math.abs(bounds.width - rect.width) < 1 && Math.abs(bounds.height - rect.height) < 1 &&
         getComputedStyle(bubble).backgroundColor === 'rgba(0, 0, 0, 0)';
     }), 'video is flush with all four edges');
     for (const id of [62,65]) assert.equal(await page.locator('.tel-msg[data-mid="' + id + '"] .tel-caption .tel-msg-text').textContent(), 'Caption');
@@ -118,7 +147,7 @@ module.exports = async function exercisePlayback(page, mobile) {
   } finally {
     await page.evaluate(() => {
       const thread = telThread(telPeerKey(telState.peer));
-      thread.msgs = thread.msgs.filter(m => m.id < 61 || m.id > 66);
+      thread.msgs = thread.msgs.filter(m => m.id < 61 || m.id > 68);
       telRender();
     });
     await page.unroute('**/api/tel/attachment', route);

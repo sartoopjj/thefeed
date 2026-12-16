@@ -61,7 +61,7 @@ function load(tg) {
   const state = { peer, threads: {} };
   const code = [
     fn('telHistoryQuery'), fn('telNewestRealID'), optional('telFetchCursor'),
-    fn('telMergeMessages'), fn('telDropDeleted'), fn('telThreadFetchNew'),
+    fn('telNeedsAlbumMetadata'), fn('telMergeMessages'), fn('telDropDeleted'), fn('telThreadFetchNew'),
   ].join('\n');
   const api = new Function(
     'telState', 'telThread', 'telPeerKey', 'telCall', 'telCallQuiet', 'telBgOp', 'telOp', 'telRender',
@@ -106,6 +106,18 @@ const sendAck = (th, msgId, text) => {
 
   await api.telThreadFetchNew(true);
   eq('a later poll asks from the newest fetched id', tg.asked[tg.asked.length - 1].minId, 12);
+}
+
+// An acknowledged upload is not a cached photo from an older client.
+{
+  const tg = fakeTelegram();
+  const { api, thread } = load(tg);
+  await api.telThreadFetchNew(true);
+  tg.add({ id: 11, text: 'arrived before upload' });
+  tg.add({ id: 12, out: true, media: 'file', albumId: '0' });
+  api.telMergeMessages(thread(), [{id:12, out:true, sent:true, media:'file'}], true);
+  await api.telThreadFetchNew(false);
+  eq('refresh after upload preserves the history cursor', thread().msgs.map(m => m.id), [11,12]);
 }
 
 // --- more arrived than one page holds -----------------------------------------
@@ -160,6 +172,52 @@ const sendAck = (th, msgId, text) => {
   tg.del(31);   // deleted for everyone; nothing new is sent
   await api.telThreadFetchNew(true);
   eq('a message deleted on Telegram is gone on the next poll', thread().msgs.map((m) => m.id), [30]);
+}
+
+// A cached chat from before album support needs one metadata refresh.
+{
+  const tg = fakeTelegram();
+  const { api, thread } = load(tg);
+  for (const id of [10, 11]) tg.add({ id, media:'photo', mediaId:String(id), albumId:'-9007199254740993', mediaWidth:80, mediaHeight:120 });
+  await api.telThreadFetchNew(true);
+  for (const m of thread().msgs) { delete m.albumId; delete m.mediaWidth; }
+  await api.telThreadFetchNew(false);
+  eq('old rows regain group IDs and dimensions', thread().msgs.map(m => [m.albumId, m.mediaWidth]),
+    [['-9007199254740993', 80], ['-9007199254740993', 80]]);
+  await api.telThreadFetchNew(false);
+  eq('the next refresh only requests new messages', tg.asked.map(q => q.minId), [0, 9, 11]);
+  api.telMergeMessages(thread(), [{id:10, text:'now text only', editDate:200}], true);
+  eq('media removal clears stale size and grouping', [thread().msgs[0].albumId, thread().msgs[0].mediaWidth], [undefined, undefined]);
+}
+
+// Backfilling missing album IDs is optional and must yield to file transfers.
+{
+  const peer = {kind:'channel', id:7};
+  const th = {fetched:true, msgs:[{id:12, media:'photo'}]};
+  let busy = true, reads = 0, merged = 0, pending, finish, signal;
+  const api = new Function(
+    'telState', 'telFileTransfer', 'telVisibleMsgIDs', 'telPeerKey', 'TEL_PENDING_BASE', 'TEL_HISTORY_PAGE',
+    'telBgOp', 'telCallQuiet', 'telDropDeleted', 'telMergeMessages', 'telRender',
+    'var telHistCtl, telStatsCtl;\n' + ['telHistoryQuery', 'telNeedsAlbumMetadata', 'telRefreshLegacyAlbumPage',
+      'telAbortStats'].map(fn).join('\n') +
+    ';return {refresh:telRefreshLegacyAlbumPage, abort:telAbortStats, idle:()=>!telHistCtl && !telStatsCtl};'
+  )({peer}, () => busy, () => [12], p => p.id, 1e12, PAGE,
+    (_, run) => { pending = run(); }, (_, __, s) => {
+      reads++;
+      signal = s;
+      return new Promise(resolve => { finish = resolve; });
+    }, () => {}, () => { merged++; }, () => {});
+  eq('no optional read during transfer', [api.refresh(th,peer), reads], [false,0]);
+  busy = false;
+  api.refresh(th,peer);
+  api.abort();
+  finish({messages:[]});
+  await pending;
+  eq('an interrupted optional read ignores late responses', [signal.aborted, merged, api.idle()], [true,0,true]);
+  api.refresh(th,peer);
+  finish({messages:[]});
+  await pending;
+  eq('retry once after interruption', [reads, merged, api.refresh(th,peer)], [2,1,false]);
 }
 
 // --- the "edited" mark -----------------------------------------------------

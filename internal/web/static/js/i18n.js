@@ -144,6 +144,9 @@ var I18N = {
     tel_upload_progress: 'ارسال فایل · {sent} از {total}',
     tel_upload_relay_progress: 'ارسال به رله · حدود {sent} از {total}',
     tel_photo_quality: 'کیفیت عکس',
+    tel_slide_previous: 'عکس قبلی',
+    tel_slide_next: 'عکس بعدی',
+    tel_photo_one_quality: 'برای این عکس کیفیت دیگری موجود نیست.',
     tel_download_active: 'در حال دانلود فایل',
     tel_upload_busy: 'دو فایل در حال ارسال هستند',
     tel_upload_attach: 'پیوست فایل',
@@ -1057,6 +1060,9 @@ var I18N = {
     tel_upload_progress: 'Uploading file · {sent} of {total}',
     tel_upload_relay_progress: 'Sending to relay · about {sent} of {total}',
     tel_photo_quality: 'Photo quality',
+    tel_slide_previous: 'Previous photo',
+    tel_slide_next: 'Next photo',
+    tel_photo_one_quality: 'No other quality is available for this photo.',
     tel_download_active: 'Downloading file',
     tel_upload_busy: 'Two files are already uploading',
     tel_upload_attach: 'Attach file',
@@ -1877,6 +1883,7 @@ function applyLang() {
       if (_msgsEl && _msgsEl.classList.contains('saved-mode')) renderSavedView();
     }
     if (typeof tmRenderChannels === 'function') tmRenderChannels();
+    if (typeof telRender === 'function') telRender();
     if (typeof renderNavBar === 'function') renderNavBar();
   } catch (e) { }
 }

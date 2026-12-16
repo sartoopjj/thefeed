@@ -50,7 +50,7 @@ func TestTelPhotoRestoreAndPreferenceAcrossPorts(t *testing.T) {
 	// A photo downloaded before the preference changed is available only in the larger quality.
 	peer := tgbridge.Peer{Kind: tgbridge.PeerChannel, ID: 7}
 	c := s.tel.store()
-	e, _, err := c.attachmentRequest(peer, 4, false, "x")
+	e, _, err := c.attachmentRequest(peer, 4, false, telAttachmentVariant{quality: "x"})
 	if err != nil {
 		t.Fatal(err)
 	}

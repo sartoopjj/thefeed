@@ -135,7 +135,7 @@ func attachmentName(name, fallback string) string {
 	return name
 }
 
-func messageAttachment(res tg.MessagesMessagesClass, peer Peer, id int) (*Attachment, error) {
+func messageAttachment(res tg.MessagesMessagesClass, peer Peer, id int, slide ...int64) (*Attachment, error) {
 	list, ok := res.AsModified()
 	if !ok || peer.Protected {
 		return nil, ErrAttachmentUnavailable
@@ -150,7 +150,13 @@ func messageAttachment(res tg.MessagesMessagesClass, peer Peer, id int) (*Attach
 		if !ok || msg.ID != id || peerKey(msg.PeerID) != mappedPeerKey(peer) {
 			continue
 		}
-		if file := messageFile(msg); file != nil {
+		var file *Attachment
+		if len(slide) > 0 && slide[0] != 0 {
+			file = slideshowFile(msg, slide[0])
+		} else {
+			file = messageFile(msg)
+		}
+		if file != nil {
 			return file, nil
 		}
 		break
@@ -192,20 +198,13 @@ func attachmentChatPolicy(chats []tg.ChatClass, peer Peer) error {
 
 // messageFile is the common eligibility check for fresh and cached references.
 func messageFile(msg *tg.Message) *Attachment {
-	timed, _ := selfDestruct(msg.Media)
-	if ttl, _ := msg.GetTTLPeriod(); msg.Noforwards || timed || ttl > 0 {
+	if !attachmentMessageAllowed(msg) {
 		return nil
 	}
 	switch m := msg.Media.(type) {
 	case *tg.MessageMediaPhoto:
 		if p, ok := m.Photo.(*tg.Photo); ok {
-			kind, size := photoVariant(p)
-			if size > 0 {
-				return &Attachment{
-					Name: fmt.Sprintf("photo-%d.jpg", p.ID), MIME: "image/jpeg",
-					Size: size, MediaID: p.ID, EditDate: msg.EditDate, dc: p.DCID, photo: p, location: p.AsInputPhotoFileLocation(kind),
-				}
-			}
+			return photoFile(p, msg.EditDate)
 		}
 	case *tg.MessageMediaDocument:
 		if d, ok := m.Document.(*tg.Document); ok && d.Size >= 0 {
@@ -229,6 +228,36 @@ func messageFile(msg *tg.Message) *Attachment {
 				Name: attachmentName(name, fallback), MIME: typ,
 				Size: d.Size, MediaID: d.ID, EditDate: msg.EditDate, dc: d.DCID, location: d.AsInputDocumentFileLocation(""),
 			}
+		}
+	}
+	return nil
+}
+
+func attachmentMessageAllowed(msg *tg.Message) bool {
+	timed, _ := selfDestruct(msg.Media)
+	ttl, _ := msg.GetTTLPeriod()
+	return !msg.Noforwards && !timed && ttl <= 0
+}
+
+func photoFile(p *tg.Photo, editDate int) *Attachment {
+	kind, size := photoVariant(p)
+	if size <= 0 {
+		return nil
+	}
+	return &Attachment{
+		Name: fmt.Sprintf("photo-%d.jpg", p.ID), MIME: "image/jpeg",
+		Size: size, MediaID: p.ID, EditDate: editDate, dc: p.DCID, photo: p, location: p.AsInputPhotoFileLocation(kind),
+	}
+}
+
+func slideshowFile(msg *tg.Message, id int64) *Attachment {
+	if !attachmentMessageAllowed(msg) {
+		return nil
+	}
+	slides, _ := richSlideshow(msg)
+	for _, s := range slides {
+		if s.photo.ID == id {
+			return photoFile(s.photo, msg.EditDate)
 		}
 	}
 	return nil
@@ -258,8 +287,9 @@ func (b *Bridge) downloadAttachment(ctx context.Context, peer Peer, id int, resu
 		return ErrAttachmentUnavailable
 	}
 	var a *Attachment
+	key := attachmentRefKey{msg: id, slide: attachmentSlideID(ctx)}
 	if resume {
-		a = b.cachedAttachmentRef(api, peer, id)
+		a = b.cachedAttachmentRef(api, peer, key)
 	}
 	cached := a != nil
 	if !cached {
@@ -296,7 +326,7 @@ func (b *Bridge) downloadAttachment(ctx context.Context, peer Peer, id int, resu
 	if cached && tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_INVALID") {
 		// The next background attempt revalidates the message before
 		// resuming the authenticated local checkpoint.
-		b.forgetAttachmentRef(api, id, a)
+		b.forgetAttachmentRef(api, key, a)
 	}
 	return err
 }
@@ -365,7 +395,7 @@ func resolveAttachment(ctx context.Context, api *tg.Client, peer Peer, id int) (
 	if err != nil {
 		return nil, err
 	}
-	a, err := messageAttachment(res, peer, id)
+	a, err := messageAttachment(res, peer, id, attachmentSlideID(ctx))
 	// getMessages can return a minimal channel, or omit the chat entity.
 	// Resolve its current settings before treating that message as exportable.
 	if errors.Is(err, errAttachmentChatMissing) {
@@ -379,7 +409,7 @@ func resolveAttachment(ctx context.Context, api *tg.Client, peer Peer, id int) (
 			return nil, err
 		}
 		list, _ := res.AsModified()
-		a, err = messageAttachment(&tg.MessagesMessages{Messages: list.GetMessages(), Chats: chats.GetChats()}, peer, id)
+		a, err = messageAttachment(&tg.MessagesMessages{Messages: list.GetMessages(), Chats: chats.GetChats()}, peer, id, attachmentSlideID(ctx))
 	}
 	return a, err
 }
