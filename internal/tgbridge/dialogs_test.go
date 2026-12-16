@@ -755,3 +755,24 @@ func TestDialogPeerCarriesSelf(t *testing.T) {
 		t.Fatalf("expected only the first dialog to be self: %+v", rows)
 	}
 }
+
+func TestDialogLatestMediaPreview(t *testing.T) {
+	peer := &tg.PeerUser{UserID: 1}
+	photo := &tg.Message{ID: 12, PeerID: peer, Date: 21}
+	photo.SetMedia(&tg.MessageMediaPhoto{})
+	res := &tg.MessagesDialogs{Dialogs: []tg.DialogClass{&tg.Dialog{Peer: peer, TopMessage: 12}}, Users: []tg.UserClass{&tg.User{ID: 1}}, Messages: []tg.MessageClass{&tg.Message{ID: 11, PeerID: peer, Message: "old", Date: 21}, photo}}
+	check := func(text, kind string) {
+		t.Helper()
+		d := dialogsFrom(res, NotifyDefaults{})[0]
+		if d.Preview != text || d.PreviewMedia != kind {
+			t.Fatalf("%q %q", d.Preview, d.PreviewMedia)
+		}
+	}
+	check("", "photo")
+	photo.SetGroupedID(45)
+	check("", "album")
+	photo.Message = "caption"
+	check("caption", "")
+	photo.SetTTLPeriod(60)
+	check("", "")
+}

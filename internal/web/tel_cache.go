@@ -831,11 +831,7 @@ func (c *telCache) bumpRow(p tgbridge.Peer, last tgbridge.Message, unread int) {
 	row.Peer = p
 	if last.ID > 0 {
 		row.TopMsg, row.When = last.ID, last.Date
-		if last.Expires > 0 {
-			row.Preview = ""
-		} else if last.Text != "" {
-			row.Preview = last.Text
-		}
+		row.Preview, row.PreviewMedia = last.DialogPreview()
 	}
 	row.Unread += unread
 	c.data.Dialogs = append([]tgbridge.Dialog{row}, c.data.Dialogs...)

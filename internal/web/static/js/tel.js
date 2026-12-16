@@ -1598,6 +1598,7 @@ function telApplyPage(page, replace, first) {
       // repairs such rows from Telegram; carrying the flag keeps the row here
       // faithful to the one there.
       cur.notifyUnknown = d.notifyUnknown;
+      cur.previewMedia = d.previewMedia || '';
       cur.preview = d.preview || '';
     }
   });
@@ -2086,20 +2087,19 @@ function telTouchPreview(key, th) {
   if (!d) return;
   if (th.deleted && th.deleted.has(d.topMsg)) {
     d.topMsg = telNewestRealID(th);
-    d.preview = '';
+    d.preview = d.previewMedia = '';
   }
   if (!th.msgs.length) return;
   // A placeholder's id must never reach topMsg: it pages the history.
   var newest = telNewestRealID(th);
   if (newest) d.topMsg = Math.max(d.topMsg || 0, newest);
-  var last = th.msgs[th.msgs.length - 1];
-  if (last.text) d.preview = last.text;
-  // The row's time is the newest REAL message's, which is Telegram's clock.
-  // A placeholder or a failed send carries this device's, often far off.
-  var when = 0;
-  for (var i = th.msgs.length - 1; i >= 0; i--) {
-    if (th.msgs[i].id < TEL_PENDING_BASE) { when = th.msgs[i].date || 0; break; }
-  }
+  // The preview and timestamp must come from the same acknowledged message.
+  if (!newest || newest !== d.topMsg) return;
+  var last = th.msgs.find(function (m) { return m.id === newest; });
+  if (!last) return;
+  d.preview = last.expires || last.timed ? '' : last.text || '';
+  d.previewMedia = d.preview || last.expires || last.timed ? '' : telPreviewKind(last);
+  var when = last.date || 0;
   if (when > (d.when || 0)) {
     d.when = when;
     // As in Telegram: the conversation moves up at once.
@@ -3740,7 +3740,7 @@ function telRenderDialogs() {
       (d.muted ? '<span class="tel-row-muted" title="' + telAttrQ(telT('tel_muted')) +
         '" aria-label="' + telAttrQ(telT('tel_muted')) + '">' + icon('bellOff') + '</span>' : '') +
       '</span>' +
-      '<span class="tel-row-prev" dir="auto">' + telFlag(telEsc(d.preview || '')) + '</span>' +
+      '<span class="tel-row-prev" dir="auto">' + (d.previewMedia && !d.preview ? telEsc(telMediaLabel({media:d.previewMedia})) : telFlag(telEsc(d.preview || ''))) + '</span>' +
       '</span>' +
       '<span class="tel-row-side">' +
       '<span class="tel-row-when">' + telEsc(telFmtWhen(d.when)) + '</span>' +
@@ -3814,6 +3814,11 @@ function telExpireTick() {
 // and applies the search.
 function telVisibleMessages(th) {
   var q = telSearchFor('thread');
+  // Reset even when the new query has no slides to render.
+  if (th.slideQuery !== q) {
+    th.slideQuery = q;
+    th.searchSlides = q ? new Map() : null;
+  }
   var now = Date.now() / 1000;
   var live = th.msgs.filter(function (m) {
     return !m.service && !(m.expires && now >= m.expires);
@@ -4097,10 +4102,17 @@ function telFwdHTML(m) {
 
 // telMediaLabel names an attachment in words, for a reply strip quoting a
 // message that has no text of its own.
+function telPreviewKind(m) {
+  if (!m) return '';
+  if ((m.albumId && m.albumId !== '0') || (m.slides && m.slides.length > 1)) return 'album';
+  return m.slides && m.slides.length ? 'photo' : m.media || '';
+}
+
 function telMediaLabel(m) {
-  if (!m || !m.media) return '';
-  var k = telT('tel_media_' + m.media);
-  return k === 'tel_media_' + m.media ? telT('tel_media_other') : k;
+  var kind = telPreviewKind(m);
+  if (!kind) return '';
+  var k = telT('tel_media_' + kind);
+  return k === 'tel_media_' + kind ? telT('tel_media_other') : k;
 }
 
 // telStatsHTML is a channel post's views and reactions, the way the feed shows
@@ -4680,14 +4692,24 @@ async function telReadCachedAttachment(entry, body, signal) {
       name: decodeURIComponent(response.headers.get('X-Attachment-Name') || '') || entry.filename || 'attachment'};
     entry.prefix = etag && /^"[^"]*"$/.test(etag) ? prefix : null;
   } else throw new Error('invalid response');
-  var reader = response.body.getReader();
-  while (true) {
-    var chunk = await reader.read();
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    var part = await response.blob();
     if (signal.aborted) return;
-    if (chunk.done) break;
-    prefix.length += chunk.value.byteLength;
-    if (prefix.length > prefix.total) throw new Error('invalid length');
-    prefix.parts.push(chunk.value);
+    if (part.size > Number(length)) throw new Error('invalid length');
+    if (part.size < Number(length)) throw new TypeError('incomplete file');
+    prefix.parts.push(part);
+    prefix.length += part.size;
+  } else {
+    var reader = response.body.getReader();
+    while (prefix.length < prefix.total) {
+      var chunk = await reader.read();
+      if (signal.aborted) return;
+      if (chunk.done) break;
+      prefix.length += chunk.value.byteLength;
+      if (prefix.length > prefix.total) throw new Error('invalid length');
+      prefix.parts.push(chunk.value);
+    }
+    reader.cancel().catch(function () {});
   }
   if (prefix.length !== prefix.total) throw new TypeError('incomplete file');
   if (entry.media === 'photo' && (!prefix.total || prefix.mime !== 'image/jpeg')) throw new Error('invalid photo');
@@ -5101,6 +5123,14 @@ function telAlbumFooter(row, peer, readOutbox) {
 }
 
 function telSlideIndex(th, m) {
+  var q = telSearchFor('thread');
+  if (q) {
+    var selected = th.searchSlides && th.searchSlides.get(m.id);
+    if (selected == null) selected = m.slides.findIndex(function (s) {
+      return (s.text || '').toLowerCase().includes(q);
+    });
+    if (selected >= 0) return Math.min(selected, m.slides.length - 1);
+  }
   return Math.min(th.slideIndex && th.slideIndex.get(m.id) || 0, m.slides.length - 1);
 }
 
@@ -5126,7 +5156,7 @@ function telStepSlide(control, step) {
   var index = telSlideIndex(th, m) + step;
   if (index < 0 || index >= m.slides.length) return;
   th.slideIndex = th.slideIndex || new Map();
-  th.slideIndex.set(m.id, index);
+  (telSearchFor('thread') ? th.searchSlides : th.slideIndex).set(m.id, index);
   var focusWasOnControl = document.activeElement === control;
   telRender();
   if (focusWasOnControl) {

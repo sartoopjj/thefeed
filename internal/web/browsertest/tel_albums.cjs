@@ -145,6 +145,30 @@ module.exports = async function exerciseAlbums(page, jpeg, mobile) {
       };
     });
     assert.equal(await card(), '84:' + slideIDs[0]);
+    await page.evaluate(() => {
+      const m = telFindMsg(84);
+      m.slides[1].text = 'Second slide';
+      telState.searchIn = 'thread';
+      telOnSearch('SECOND');
+    });
+    assert.equal(await card(), '84:' + slideIDs[1]);
+    await prev.click();
+    assert.equal(await card(), '84:' + slideIDs[0]);
+    await page.evaluate(() => telOnSearch('no results here'));
+    assert.equal(await slide.count(), 0);
+    await page.evaluate(() => telOnSearch('second'));
+    assert.equal(await card(), '84:' + slideIDs[1]);
+    await page.evaluate(() => {
+      delete telFindMsg(84).slides[1].text;
+      telToggleSearch('thread');
+    });
+    assert.equal(await card(), '84:' + slideIDs[0]);
+    assert.equal(await page.evaluate(() => {
+      const th = {msgs:[{id:84, slides:telFindMsg(84).slides}]};
+      const box = document.createElement('div');
+      box.innerHTML = telReplyHTML({replyTo:84}, th);
+      return box.querySelector('.tel-reply-text').textContent;
+    }), 'Album');
     assert.deepEqual(await arrows(), {previousOnLeft:true,previous:['‹','ltr','none'],next:['›','ltr','none']});
     await page.evaluate(() => { lang = 'fa'; applyLang(); });
     assert.deepEqual(await arrows(), {previousOnLeft:false,previous:['›','ltr','none'],next:['‹','ltr','none']});

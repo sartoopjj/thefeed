@@ -84,8 +84,9 @@ type Dialog struct {
 	// PinOrder is a pinned conversation's place among the pins, from 1, as
 	// the list page gave them (Telegram lists pins first, in the user's
 	// order). 0 when not pinned or not read from a list page.
-	PinOrder int    `json:"pinOrder,omitempty"`
-	Preview  string `json:"preview,omitempty"`
+	PinOrder     int    `json:"pinOrder,omitempty"`
+	Preview      string `json:"preview,omitempty"`
+	PreviewMedia string `json:"previewMedia,omitempty"`
 	// Muted mirrors Telegram's own notification setting for this
 	// conversation. A muted chat still counts unread -- it just must not
 	// interrupt, which is the entire reason someone mutes a busy channel.

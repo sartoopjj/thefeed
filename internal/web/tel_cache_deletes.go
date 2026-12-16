@@ -143,14 +143,12 @@ func (c *telCache) rePreviewLocked(key string, gone map[int]bool, kept []tgbridg
 		if telCacheKey(row.Peer) != key || !gone[row.TopMsg] {
 			continue
 		}
-		row.Preview = ""
+		row.Preview, row.PreviewMedia = "", ""
 		row.TopMsg, row.When = 0, 0
 		for j := len(kept) - 1; j >= 0; j-- {
 			if !kept[j].Service {
 				row.TopMsg, row.When = kept[j].ID, kept[j].Date
-				if kept[j].Expires == 0 {
-					row.Preview = kept[j].Text
-				}
+				row.Preview, row.PreviewMedia = kept[j].DialogPreview()
 				break
 			}
 		}

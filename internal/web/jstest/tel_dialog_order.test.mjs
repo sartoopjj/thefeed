@@ -24,10 +24,9 @@ function harness() {
   const telState = { dialogs: [], more: false, total: 0, cursor: null };
   const env = {
     telState, telRender() {}, TEL_DIALOG_MAX: 400, TEL_PENDING_BASE: 1e12,
-    telNewestRealID: (th) => Math.max(...th.msgs.filter((m) => !m.pending).map((m) => m.id)),
   };
   const names = Object.keys(env);
-  const body = ['telPeerKey', 'telSortDialogs', 'telApplyPage', 'telDialogFor', 'telTouchPreview'].map(grab).join('\n') +
+  const body = ['telPeerKey', 'telSortDialogs', 'telApplyPage', 'telDialogFor', 'telNewestRealID', 'telPreviewKind', 'telTouchPreview'].map(grab).join('\n') +
     '\nreturn { telApplyPage, telTouchPreview };';
   return { telState, ...new Function(...names, body)(...names.map((n) => env[n])) };
 }
@@ -111,6 +110,10 @@ const order = (st) => st.dialogs.map((d) => d.peer.kind + ':' + d.peer.id);
     { id: 1e12 + 2, date: now + 86400, text: 'failed', out: true, failed: true }] };
   h.telTouchPreview('user:2', th);
   eq('a failed message\'s phone time does not order the list', h.telState.dialogs.find((d) => d.peer.id === '2').when, now - 10);
+  eq('failed send does not mask the real preview', h.telState.dialogs.find(d => d.peer.id === '2').preview, 'new from them');
+  th.msgs[1] = {id:4002, media:'photo', date:now-10};
+  h.telTouchPreview('user:2', th);
+  eq('a captionless photo replaces the previous text', h.telState.dialogs.find(d => d.peer.id === '2').previewMedia, 'photo');
   eq('the newer chat stays above', order(h.telState), ['channel:1', 'user:2']);
 }
 

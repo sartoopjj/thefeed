@@ -180,38 +180,20 @@ func dialogsFrom(res tg.MessagesDialogsClass, def NotifyDefaults) []Dialog {
 			chatByID[cc.ID] = peerFromChannel(cc)
 		}
 	}
-	// Top message text and time, for the list row. A media-only message has no
-	// text but still dates the row, so the two are indexed separately.
-	previewByPeer := make(map[string]string, len(messages))
-	whenByPeer := make(map[string]int, len(messages))
-	for _, m := range messages {
-		var (
-			key  string
-			text string
-			date int
-		)
-		switch msg := m.(type) {
+	// Keep the preview and timestamp tied to the same message.
+	top := make(map[string]Message, len(messages))
+	for _, raw := range messages {
+		var key string
+		switch m := raw.(type) {
 		case *tg.Message:
-			key, text, date = peerKey(msg.PeerID), msg.Message, msg.Date
-			// A self-destructing message is not left behind as a preview.
-			if ttl, ok := msg.GetTTLPeriod(); ok && ttl > 0 {
-				text = ""
-			}
+			key = peerKey(m.PeerID)
 		case *tg.MessageService:
-			key, date = peerKey(msg.PeerID), msg.Date
+			key = peerKey(m.PeerID)
 		default:
 			continue
 		}
-		if key == "" {
-			continue
-		}
-		if text != "" {
-			if _, seen := previewByPeer[key]; !seen {
-				previewByPeer[key] = text
-			}
-		}
-		if date > whenByPeer[key] {
-			whenByPeer[key] = date
+		if m, ok := messageFrom(raw, nil); ok && m.ID >= top[key].ID {
+			top[key] = m
 		}
 	}
 
@@ -250,17 +232,19 @@ func dialogsFrom(res tg.MessagesDialogsClass, def NotifyDefaults) []Dialog {
 			pins++
 			pinOrder = pins
 		}
+		preview, media := top[key].DialogPreview()
 		out = append(out, Dialog{
-			Peer:       peer,
-			Unread:     d.UnreadCount,
-			TopMsg:     d.TopMessage,
-			When:       whenByPeer[key],
-			ReadOutbox: d.ReadOutboxMaxID,
-			ReadInbox:  d.ReadInboxMaxID,
-			Pinned:     d.Pinned,
-			PinOrder:   pinOrder,
-			Preview:    previewByPeer[key],
-			Muted:      mutedNow(d.NotifySettings, def.For(peer.Kind)),
+			Peer:         peer,
+			Unread:       d.UnreadCount,
+			TopMsg:       d.TopMessage,
+			When:         top[key].Date,
+			ReadOutbox:   d.ReadOutboxMaxID,
+			ReadInbox:    d.ReadInboxMaxID,
+			Pinned:       d.Pinned,
+			PinOrder:     pinOrder,
+			Preview:      preview,
+			PreviewMedia: media,
+			Muted:        mutedNow(d.NotifySettings, def.For(peer.Kind)),
 		})
 	}
 	return out
@@ -738,4 +722,21 @@ func sentMessage(ups tg.UpdatesClass, randomID int64) Sent {
 		out.Date = date
 	}
 	return out
+}
+
+// DialogPreview returns text or a media kind for the UI to localize.
+func (m Message) DialogPreview() (string, string) {
+	if m.Expires != 0 || m.Timed {
+		return "", ""
+	}
+	if m.Text != "" {
+		return m.Text, ""
+	}
+	if len(m.Slides) > 1 || (m.AlbumID != "" && m.AlbumID != "0") {
+		return "", "album"
+	}
+	if len(m.Slides) == 1 {
+		return "", MediaPhoto
+	}
+	return "", m.Media
 }
