@@ -3157,7 +3157,9 @@ function telAutoCheckServers() {
 // query count.
 function telRenderProgress() {
   // No id: rendered on both surfaces, updated by class.
-  return '<div class="tel-prog-wrap">' +
+  return '<div class="tel-prog-wrap" dir="' + telUIDir() + '">' +
+    '<button type="button" class="tel-prog-toggle" aria-expanded="false" aria-label="' +
+    telEsc(telT('tel_progress_details')) + '" onclick="telToggleProgress()"></button>' +
     '<div class="tel-prog"><div class="tel-prog-fill"></div></div>' +
     // dir="auto", like every other line of text here: the strip sits inside
     // panes that are pinned to ltr for bubble sides, and without this the
@@ -3271,6 +3273,12 @@ function telPaintProgress() {
     b.title = t;
     b.setAttribute('aria-label', t);
   });
+  // A render can replace both strips during the gap between operations.
+  if (running) telState.lastProgress = { label: label, pct: pct };
+  else if (telState.lastProgress) {
+    label = telState.lastProgress.label;
+    pct = telState.lastProgress.pct;
+  }
   telProgShow(!!running);
   document.querySelectorAll('.tel-prog-wrap').forEach(function (w) {
     w.classList.toggle('known', pct > 0);
@@ -3279,7 +3287,7 @@ function telPaintProgress() {
     var lb = w.querySelector('.tel-prog-label');
     // Blank means "between operations", and the strip is still up then -- a
     // bar with no text under it reads as broken, so keep the last label.
-    if (lb && label) lb.textContent = label;
+    if (lb && label && lb.textContent !== label) lb.textContent = label;
   });
 }
 
@@ -3290,9 +3298,18 @@ function telPaintProgress() {
    bound to each one strobes.
    So visibility is held: it stays up across the gap between operations, and
    once up it stays long enough to be read. */
-var TEL_PROG_LINGER_MS = 600;
+var TEL_PROG_LINGER_MS = 2000;
 var TEL_PROG_MIN_MS = 450;
 var telProgOn = false;
+var telProgExpanded = false;
+try { telProgExpanded = localStorage.getItem('telProgExpanded') === '1'; } catch (e) { }
+
+function telToggleProgress() {
+  telProgExpanded = !telProgExpanded;
+  try { localStorage.setItem('telProgExpanded', telProgExpanded ? '1' : '0'); } catch (e) { }
+  telProgApply();
+}
+
 var telProgSince = 0;
 var telProgHideAt = null;
 
@@ -3308,6 +3325,7 @@ function telProgShow(on) {
     telProgHideAt = setTimeout(function () {
       telProgHideAt = null;
       telProgOn = false;
+      telState.lastProgress = null;
       telProgApply();
     }, Math.max(TEL_PROG_LINGER_MS, TEL_PROG_MIN_MS - shown));
   }
@@ -3318,6 +3336,9 @@ function telProgApply() {
   document.documentElement.classList.toggle('tel-prog-on', telProgOn);
   document.querySelectorAll('.tel-prog-wrap').forEach(function (w) {
     w.classList.toggle('on', telProgOn);
+    w.classList.toggle('expanded', telProgExpanded);
+    var toggle = w.querySelector('.tel-prog-toggle');
+    if (toggle) toggle.setAttribute('aria-expanded', String(telProgExpanded));
   });
 }
 

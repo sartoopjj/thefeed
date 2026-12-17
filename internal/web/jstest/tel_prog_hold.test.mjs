@@ -22,7 +22,7 @@ const eq = (name, got, want) => {
 // Run the real visibility owner out of tel.js against a fake clock and DOM.
 const block = src.match(/var TEL_PROG_LINGER_MS[\s\S]*?\nfunction telProgApply\(\) \{[\s\S]*?\n\}/)[0];
 
-function harness() {
+function harness(storage) {
   let now = 0;
   const timers = [];
   const shown = [];           // every visibility CHANGE the DOM would see
@@ -38,13 +38,13 @@ function harness() {
     querySelectorAll: () => [],
   };
   const api = new Function(
-    'document', 'setTimeout', 'clearTimeout', 'Date',
-    block + '; return { show: telProgShow };',
-  )(fakeDoc, (fn, ms) => { timers.push({ at: now + ms, fn }); return timers.length; },
+    'localStorage', 'document', 'setTimeout', 'clearTimeout', 'Date',
+    'var telState = {}; ' + block + '; return { show: telProgShow, toggle: telToggleProgress, expanded: () => telProgExpanded };',
+  )(storage, fakeDoc, (fn, ms) => { timers.push({ at: now + ms, fn }); return timers.length; },
     (id) => { if (id) timers[id - 1] = null; },
     { now: () => now });
   return {
-    show: api.show,
+    ...api,
     advance(ms) {
       const end = now + ms;
       for (; ;) {
@@ -90,7 +90,9 @@ eq('and it does come down', h.visible, false);
 h = harness();
 h.show(true); h.advance(30000);
 eq('a long fetch keeps the bar up', h.visible, true);
-h.show(false); h.advance(1000);
+h.show(false); h.advance(1999);
+eq('hold across a longer pause', h.visible, true);
+h.advance(1);
 eq('and it goes down after it ends', h.visible, false);
 
 // --- it is never left up ---------------------------------------------------
@@ -102,6 +104,19 @@ h.show(true); h.advance(1000);
 h.show(false); h.advance(100);   // hide pending
 h.show(true); h.advance(5000);   // a new operation claims it
 eq('a new operation cancels a pending hide', h.visible, true);
+
+const values = new Map();
+const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+h = harness(storage);
+h.show(true); h.toggle(); h.show(false); h.advance(2100); h.show(true);
+eq('expanded after idle', h.expanded(), true);
+h = harness(storage);
+eq('expanded after reload', h.expanded(), true);
+h.toggle();
+eq('collapsed after reload', harness(storage).expanded(), false);
+h = harness();
+h.toggle();
+eq('works without storage', h.expanded(), true);
 
 // --- the strip stays out of the layout ------------------------------------
 
@@ -126,7 +141,7 @@ const padTop = (body) => {
   if (!m) throw new Error('no top padding in ' + JSON.stringify(body));
   return Number(m[1]);
 };
-// The topbar ends at 60px, the strip floats at 66-100px. Reserving only the
+// The topbar ends at 60px, the collapsed strip floats at 60-62px. Reserving only the
 // topbar is ~68px; reserving the strip too was 108px and showed as a dead band.
 eq('the conversation reserves the topbar only, not the strip',
   padTop(ruleOf('.tel-msgs')) < 100, true);

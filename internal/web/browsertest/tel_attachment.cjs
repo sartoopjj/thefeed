@@ -161,6 +161,10 @@ async function exercise(browser, platform, theme) {
     }, [photoWidth, photoHeight]);
     Buffer.from(jpeg, 'base64').copy(photo);
     await mount();
+    if (mobile) {
+      await require('./tel_progress.cjs')(page);
+      await mount();
+    }
     await button(1, 'Download').waitFor();
     const photoBox = card(1).locator('.tel-photo-box');
     const photoSize = await photoBox.evaluate(box => [box.offsetWidth, box.offsetHeight]);

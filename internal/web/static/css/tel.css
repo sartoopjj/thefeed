@@ -405,16 +405,14 @@ html.tel-section #telPane {
 /* Where the strip sits, and how much room is kept clear for it. One pair of
    values, so the two can never drift apart. */
 :root {
-  --tel-prog-top: 64px;
-  --tel-prog-room: 46px;
+  --tel-prog-top: 60px;
+  --tel-prog-room: 34px;
 }
 
 .tel-prog-wrap {
   display: none;
-  flex-direction: column;
-  gap: 4px;
-  flex: 0 0 auto;
-  margin: 2px 14px 0;
+  height: 2px;
+  border-radius: 0 0 12px 12px;
 }
 
 .tel-prog-wrap.on {
@@ -433,19 +431,77 @@ html.tel-section #telPane {
 #telPane .tel-prog-wrap {
   position: absolute;
   top: var(--tel-prog-top);
-  inset-inline: 14px;
+  inset-inline: 28px;
   z-index: 5;
-  /* Floating over the list, so it has to be opaque enough to read against
-     whatever scrolls under it -- it was landing on the sticky date header.
-     Alpha, never a backdrop blur: these run on weak phones. */
-  padding: 5px 10px;
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--bg2) 96%, transparent);
+}
+
+.tel-prog-wrap.expanded {
+  height: 30px;
+  background: var(--bg2);
   box-shadow: var(--shadow-sm);
 }
 
+.tel-prog-toggle {
+  position: absolute;
+  inset-inline-end: 0;
+  top: 2px;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 0 0 10px 10px;
+  background: var(--bg2);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.tel-prog-wrap.expanded .tel-prog-toggle {
+  height: 28px;
+  box-shadow: none;
+  background: transparent;
+}
+
+.tel-prog-toggle::after {
+  content: "";
+  position: absolute;
+  inset: 0 -4px -10px;
+}
+
+/* Keep the extended touch target clear of the first sidebar row. */
+#telSidebar .tel-prog-wrap.expanded .tel-prog-toggle::after {
+  bottom: -4px;
+}
+
+.tel-prog-toggle::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.tel-prog-wrap.expanded .tel-prog-toggle::before {
+  transform: translateY(2px) rotate(225deg);
+}
+
+.tel-prog-wrap.expanded .tel-prog-label {
+  display: block;
+}
+
+/* Move only the sticky date, never the scroll container or its messages. */
+@media (max-width: 768px) {
+  #telPane .tel-prog-wrap.on.expanded ~ .tel-msgs .tel-date-sep {
+    top: 34px;
+  }
+}
+
 .tel-prog {
-  height: 3px;
+  flex: 1;
+  height: 2px;
   border-radius: var(--radius-pill);
   background: var(--border);
   overflow: hidden;
@@ -477,18 +533,18 @@ html.tel-section #telPane {
 }
 
 .tel-prog-label {
+  display: none;
+  position: absolute;
+  top: 2px;
+  width: calc(100% - 36px);
+  box-sizing: border-box;
+  padding: 0 10px;
+  line-height: 28px;
   font-size: var(--text-xs);
-  color: var(--text-dim);
-  /* ONE line, trimmed.
-     The strip floats over room reserved for it, and reserved room has to be a
-     fixed amount -- so the strip has to be a fixed height. Left to wrap, this
-     label ran to four lines in the narrow sidebar, the strip grew to 135px,
-     and it covered the tab filters and the first rows again: the very problem
-     the reservation exists to solve. The words that matter come first, so
-     what is cut is the detail, not the subject. */
+  color: var(--text);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-x: auto;
+  scrollbar-width: none;
   min-width: 0;
 }
 

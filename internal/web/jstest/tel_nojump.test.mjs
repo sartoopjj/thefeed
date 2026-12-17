@@ -51,9 +51,9 @@ ok('and does not measure positions to do it', !/getBoundingClientRect/.test(pain
 // fixed amount, which only works if the strip is a fixed height: left to wrap,
 // the label ran to four lines in the narrow sidebar, the strip grew to 135px,
 // and it covered the tab filters and the first rows again.
-const labelRule = css.match(/\.tel-prog-label \{[\s\S]*?\n\}/)[0];
+const labelRule = css.match(/^\.tel-prog-label \{[\s\S]*?\n\}/m)[0];
 ok('the status is one line', /white-space: nowrap/.test(labelRule));
-ok('and trims rather than wraps', /text-overflow: ellipsis/.test(labelRule));
+ok('long details scroll rather than wrap', /overflow-x: auto/.test(labelRule));
 
 // The room reserved must cover where the strip ends.
 const room = Number(css.match(/--tel-prog-room:\s*(\d+)px/)[1]);
