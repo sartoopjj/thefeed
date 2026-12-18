@@ -769,23 +769,25 @@
     #resolverPane #resolverPanelList {
       overflow-y: auto;
       max-height: none !important;
-      /* 70px clears the floating topbar (top:8 + min-height:52 ≈ 60px bottom
-         edge) with the same gap mirror/scanner use; 62px left the first IP
+      /* 78px clears the floating topbar (top:8 + min-height:52 ≈ 60px bottom
+         edge) with a gap above the search and import controls; 62px left the first IP
          tucked under the bar. */
-      padding-top: 70px;
+      padding-top: 78px;
     }
 
     /* Bank panel: only the IP box grows; cleanup + add rows keep their size. The
-       IP box clears the topbar so its rows scroll up behind it. */
+       toolbar clears the floating topbar. */
     #resolverPane #resolverPanelBank > div {
       flex: 0 0 auto;
     }
 
-    #resolverPane #resolverBankListEl {
-      padding-top: 70px;
+    #resolverPane #resolverPanelBank {
+      overflow-y: auto;
+      padding-top: 78px;
     }
 
     #resolverPane #resolverBankListEl {
+      overflow-y: auto;
       flex: 1 1 auto !important;
       max-height: none !important;
       min-height: 140px;
@@ -985,7 +987,7 @@
       font-weight: 600;
     }
 
-    html.settings-section #settingsPane .form-group input,
+    html.settings-section #settingsPane .form-group input:not([type=checkbox]),
     html.settings-section #settingsPane .form-group textarea,
     html.settings-section #settingsPane .form-group select {
       font-size: 15px;
@@ -1000,11 +1002,6 @@
       color: var(--text);
     }
 
-    html.settings-section #settingsPane input[type="checkbox"] {
-      width: 18px;
-      height: 18px;
-      flex: 0 0 auto;
-    }
 
     /* Action buttons (Set password, Refresh avatars, backup, version checks). */
     html.settings-section #settingsPane .btn {
@@ -1237,9 +1234,6 @@
       min-width: 0;
     }
 
-    .rs-toggle input {
-      width: auto;
-    }
 
     /* Small "Details" link explaining the hourly auto-check. */
     .rs-info-link {

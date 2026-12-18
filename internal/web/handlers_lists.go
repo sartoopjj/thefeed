@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -35,8 +36,10 @@ func (s *Server) persistScanResultsToList(healthy []string) {
 	s.rescanReplaceList = false
 	s.rescanFlagMu.Unlock()
 
+	s.profilesMu.Lock()
 	pl, err := s.loadProfiles()
 	if err != nil || pl == nil {
+		s.profilesMu.Unlock()
 		return
 	}
 	list := findList(pl, pl.SelectedList)
@@ -49,11 +52,15 @@ func (s *Server) persistScanResultsToList(healthy []string) {
 	}
 	// Don't shrink a populated list on routine periodic checks.
 	if !overwrite && len(list.Resolvers) > 0 {
+		s.profilesMu.Unlock()
 		return
 	}
-	list.Resolvers = append([]string(nil), healthy...)
+	list.Resolvers, _ = mergeResolvers(nil, healthy)
+	addToBank(pl, list.Resolvers)
 	list.LastUsed = time.Now().Unix()
-	if err := s.saveProfiles(pl); err != nil {
+	err = s.saveProfiles(pl)
+	s.profilesMu.Unlock()
+	if err != nil {
 		s.addLog(fmt.Sprintf("save profiles after scan: %v", err))
 		return
 	}
@@ -63,7 +70,7 @@ func (s *Server) persistScanResultsToList(healthy []string) {
 	if f != nil {
 		f.UpdateResolverPool(list.Resolvers)
 	}
-	s.addLog(fmt.Sprintf("resolvers: list %q populated with %d healthy resolvers", list.Name, len(healthy)))
+	s.addLog(fmt.Sprintf("resolvers: list %q populated with %d healthy resolvers", list.Name, len(list.Resolvers)))
 	s.broadcast("event: update\ndata: \"resolver-lists\"\n\n")
 }
 
@@ -74,24 +81,30 @@ func (s *Server) persistLastScanToProfiles(resolvers []string) {
 	if len(resolvers) == 0 {
 		return
 	}
+	s.profilesMu.Lock()
 	pl, err := s.loadProfiles()
 	if err != nil || pl == nil {
+		s.profilesMu.Unlock()
 		return
 	}
 	changed := false
 	if list := findList(pl, pl.SelectedList); list != nil && len(list.Resolvers) == 0 {
-		list.Resolvers = append([]string(nil), resolvers...)
+		list.Resolvers, _ = mergeResolvers(nil, resolvers)
+		addToBank(pl, list.Resolvers)
 		list.LastUsed = time.Now().Unix()
 		changed = true
 	}
 	if len(pl.ResolverBank) == 0 {
-		pl.ResolverBank = append([]string(nil), resolvers...)
+		addToBank(pl, resolvers)
 		changed = true
 	}
 	if !changed {
+		s.profilesMu.Unlock()
 		return
 	}
-	if err := s.saveProfiles(pl); err != nil {
+	err = s.saveProfiles(pl)
+	s.profilesMu.Unlock()
+	if err != nil {
 		s.addLog(fmt.Sprintf("save profiles after last_scan boot: %v", err))
 	}
 }
@@ -150,9 +163,11 @@ func (s *Server) migrateActiveLists(pl *ProfileList) bool {
 		// returns nil when nothing is validated → no list → the caller scans.
 		seed = usableBankResolvers(pl)
 	}
+	seed, _ = mergeResolvers(nil, seed)
 	if len(seed) == 0 {
 		return false
 	}
+	addToBank(pl, seed)
 	pl.ActiveLists = []ActiveList{{
 		Name:      defaultListName,
 		Resolvers: append([]string(nil), seed...),
@@ -188,7 +203,7 @@ func pruneResolverFromLists(pl *ProfileList, resolver string) bool {
 	for i := range pl.ActiveLists {
 		out := pl.ActiveLists[i].Resolvers[:0]
 		for _, r := range pl.ActiveLists[i].Resolvers {
-			if r == resolver {
+			if resolverKey(r) == resolverKey(resolver) {
 				changed = true
 				continue
 			}
@@ -209,7 +224,7 @@ func pruneResolversFromLists(pl *ProfileList, removed map[string]bool) bool {
 	for i := range pl.ActiveLists {
 		out := pl.ActiveLists[i].Resolvers[:0]
 		for _, r := range pl.ActiveLists[i].Resolvers {
-			if removed[r] {
+			if removed[r] || removed[resolverKey(r)] {
 				changed = true
 				continue
 			}
@@ -236,8 +251,8 @@ func sanitizeListName(raw string) string {
 	if name == "" {
 		return ""
 	}
-	if len(name) > 32 {
-		name = name[:32]
+	if chars := []rune(name); len(chars) > 32 {
+		name = string(chars[:32])
 	}
 	return name
 }
@@ -265,7 +280,7 @@ func (s *Server) handleResolverLists(w http.ResponseWriter, r *http.Request) {
 			Name      string   `json:"name"`
 			Resolvers []string `json:"resolvers,omitempty"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 			http.Error(w, "bad json", 400)
 			return
 		}
@@ -274,36 +289,46 @@ func (s *Server) handleResolverLists(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "name required", 400)
 			return
 		}
-		pl, err := s.loadProfiles()
-		if err != nil {
-			http.Error(w, err.Error(), 500)
+		resolvers, _ := mergeResolvers(nil, body.Resolvers)
+		if len(body.Resolvers) > 0 && len(resolvers) == 0 {
+			http.Error(w, "valid resolvers required", 400)
 			return
 		}
-		s.migrateActiveLists(pl)
-		if findList(pl, name) != nil {
-			http.Error(w, "list already exists", 409)
-			return
-		}
-		resolvers := body.Resolvers
-		if len(resolvers) == 0 {
+		if body.Resolvers == nil {
 			// Default: copy the currently-active resolvers so the user
 			// can label whatever's working right now.
 			s.mu.RLock()
 			f := s.fetcher
 			s.mu.RUnlock()
 			if f != nil {
-				resolvers = append([]string(nil), f.Resolvers()...)
+				resolvers, _ = mergeResolvers(nil, f.Resolvers())
 			}
 		}
+		s.profilesMu.Lock()
+		pl, err := s.loadProfiles()
+		if err != nil {
+			s.profilesMu.Unlock()
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		s.migrateActiveLists(pl)
+		if findList(pl, name) != nil {
+			s.profilesMu.Unlock()
+			http.Error(w, "list already exists", 409)
+			return
+		}
+		addToBank(pl, resolvers)
 		pl.ActiveLists = append(pl.ActiveLists, ActiveList{
 			Name:      name,
 			Resolvers: append([]string(nil), resolvers...),
 			LastUsed:  time.Now().Unix(),
 		})
 		if err := s.saveProfiles(pl); err != nil {
+			s.profilesMu.Unlock()
 			http.Error(w, err.Error(), 500)
 			return
 		}
+		s.profilesMu.Unlock()
 		s.writeListsInfo(w)
 	case http.MethodDelete:
 		var body struct {
@@ -318,8 +343,10 @@ func (s *Server) handleResolverLists(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "name required", 400)
 			return
 		}
+		s.profilesMu.Lock()
 		pl, err := s.loadProfiles()
 		if err != nil {
+			s.profilesMu.Unlock()
 			http.Error(w, err.Error(), 500)
 			return
 		}
@@ -331,10 +358,12 @@ func (s *Server) handleResolverLists(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if idx < 0 {
+			s.profilesMu.Unlock()
 			http.Error(w, "no such list", 404)
 			return
 		}
 		if len(pl.ActiveLists) == 1 {
+			s.profilesMu.Unlock()
 			http.Error(w, "cannot delete the only list", 400)
 			return
 		}
@@ -342,14 +371,23 @@ func (s *Server) handleResolverLists(w http.ResponseWriter, r *http.Request) {
 		pl.ActiveLists = append(pl.ActiveLists[:idx], pl.ActiveLists[idx+1:]...)
 		// If the deleted list was selected, pick the most recently used
 		// remaining list as the new selection and reapply.
+		best := -1
 		if strings.EqualFold(strings.TrimSpace(pl.SelectedList), removed) {
-			best := 0
+			best = 0
 			for i := 1; i < len(pl.ActiveLists); i++ {
 				if pl.ActiveLists[i].LastUsed > pl.ActiveLists[best].LastUsed {
 					best = i
 				}
 			}
 			pl.SelectedList = pl.ActiveLists[best].Name
+		}
+		if err := s.saveProfiles(pl); err != nil {
+			s.profilesMu.Unlock()
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		s.profilesMu.Unlock()
+		if best >= 0 {
 			s.mu.RLock()
 			f := s.fetcher
 			s.mu.RUnlock()
@@ -360,10 +398,6 @@ func (s *Server) handleResolverLists(w http.ResponseWriter, r *http.Request) {
 				f.UpdateResolverPool(pl.ActiveLists[best].Resolvers)
 				f.SetActiveResolvers(pl.ActiveLists[best].Resolvers)
 			}
-		}
-		if err := s.saveProfiles(pl); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
 		}
 		s.writeListsInfo(w)
 	default:
@@ -394,22 +428,27 @@ func (s *Server) handleResolverListSelect(w http.ResponseWriter, r *http.Request
 		http.Error(w, "name required", 400)
 		return
 	}
+	s.profilesMu.Lock()
 	pl, err := s.loadProfiles()
 	if err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	list := findList(pl, name)
 	if list == nil {
+		s.profilesMu.Unlock()
 		http.Error(w, "no such list", 404)
 		return
 	}
 	pl.SelectedList = list.Name
 	list.LastUsed = time.Now().Unix()
 	if err := s.saveProfiles(pl); err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	s.profilesMu.Unlock()
 	s.mu.RLock()
 	f := s.fetcher
 	checker := s.checker
@@ -488,21 +527,25 @@ func (s *Server) handleResolverListSave(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "not configured", 400)
 			return
 		}
-		resolvers = append([]string(nil), f.Resolvers()...)
+		resolvers, _ = mergeResolvers(nil, f.Resolvers())
 		if len(resolvers) == 0 {
 			http.Error(w, "no active resolvers to save", 400)
 			return
 		}
 	}
+	s.profilesMu.Lock()
 	pl, err := s.loadProfiles()
 	if err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	s.migrateActiveLists(pl)
+	addToBank(pl, resolvers)
 	existing := findList(pl, name)
 	if existing != nil {
 		if body.Mode != "overwrite" {
+			s.profilesMu.Unlock()
 			http.Error(w, "list already exists", 409)
 			return
 		}
@@ -516,9 +559,11 @@ func (s *Server) handleResolverListSave(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 	if err := s.saveProfiles(pl); err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	s.profilesMu.Unlock()
 	s.writeListsInfo(w)
 }
 
@@ -534,7 +579,7 @@ func (s *Server) handleResolverListAdd(w http.ResponseWriter, r *http.Request) {
 		Name      string   `json:"name"`
 		Resolvers []string `json:"resolvers"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 		http.Error(w, "bad json", 400)
 		return
 	}
@@ -543,36 +588,37 @@ func (s *Server) handleResolverListAdd(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "name and resolvers required", 400)
 		return
 	}
+	s.profilesMu.Lock()
 	pl, err := s.loadProfiles()
 	if err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	list := findList(pl, name)
 	if list == nil {
+		s.profilesMu.Unlock()
 		http.Error(w, "no such list", 404)
 		return
 	}
-	seen := map[string]bool{}
-	for _, r := range list.Resolvers {
-		seen[r] = true
+	incoming, _ := mergeResolvers(nil, body.Resolvers)
+	if len(incoming) == 0 {
+		s.profilesMu.Unlock()
+		http.Error(w, "valid resolvers required", 400)
+		return
 	}
-	added := 0
-	for _, r := range body.Resolvers {
-		r = strings.TrimSpace(r)
-		if r == "" || seen[r] {
-			continue
-		}
-		list.Resolvers = append(list.Resolvers, r)
-		seen[r] = true
-		added++
-	}
+	merged, added := mergeResolvers(list.Resolvers, incoming)
+	changed := !slices.Equal(list.Resolvers, merged)
+	list.Resolvers = merged
+	addToBank(pl, merged)
 	list.LastUsed = time.Now().Unix()
 	if err := s.saveProfiles(pl); err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	if added > 0 && strings.EqualFold(strings.TrimSpace(pl.SelectedList), name) {
+	s.profilesMu.Unlock()
+	if changed && strings.EqualFold(strings.TrimSpace(pl.SelectedList), name) {
 		s.mu.RLock()
 		f := s.fetcher
 		s.mu.RUnlock()
@@ -601,7 +647,7 @@ func (s *Server) handleResolverListRemove(w http.ResponseWriter, r *http.Request
 		Name      string   `json:"name"`
 		Resolvers []string `json:"resolvers"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 		http.Error(w, "bad json", 400)
 		return
 	}
@@ -610,20 +656,25 @@ func (s *Server) handleResolverListRemove(w http.ResponseWriter, r *http.Request
 		http.Error(w, "name and resolvers required", 400)
 		return
 	}
+	s.profilesMu.Lock()
 	pl, err := s.loadProfiles()
 	if err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	list := findList(pl, name)
 	if list == nil {
+		s.profilesMu.Unlock()
 		http.Error(w, "no such list", 404)
 		return
 	}
 	drop := map[string]bool{}
 	for _, r := range body.Resolvers {
-		drop[strings.TrimSpace(r)] = true
+		drop[resolverKey(r)] = true
 	}
+	before := list.Resolvers
+	list.Resolvers, _ = mergeResolvers(before, nil)
 	kept := list.Resolvers[:0]
 	removed := 0
 	for _, r := range list.Resolvers {
@@ -636,10 +687,12 @@ func (s *Server) handleResolverListRemove(w http.ResponseWriter, r *http.Request
 	list.Resolvers = kept
 	list.LastUsed = time.Now().Unix()
 	if err := s.saveProfiles(pl); err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	if removed > 0 && strings.EqualFold(strings.TrimSpace(pl.SelectedList), name) {
+	s.profilesMu.Unlock()
+	if !slices.Equal(before, list.Resolvers) && strings.EqualFold(strings.TrimSpace(pl.SelectedList), name) {
 		s.mu.RLock()
 		f := s.fetcher
 		s.mu.RUnlock()
@@ -674,20 +727,24 @@ func (s *Server) handleResolverListRename(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.EqualFold(from, to) {
-		writeJSON(w, map[string]any{"ok": true})
+		s.writeListsInfo(w)
 		return
 	}
+	s.profilesMu.Lock()
 	pl, err := s.loadProfiles()
 	if err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	if findList(pl, to) != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, "name already used", 409)
 		return
 	}
 	list := findList(pl, from)
 	if list == nil {
+		s.profilesMu.Unlock()
 		http.Error(w, "no such list", 404)
 		return
 	}
@@ -696,9 +753,11 @@ func (s *Server) handleResolverListRename(w http.ResponseWriter, r *http.Request
 		pl.SelectedList = to
 	}
 	if err := s.saveProfiles(pl); err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	s.profilesMu.Unlock()
 	s.writeListsInfo(w)
 }
 
@@ -718,6 +777,7 @@ func (s *Server) writeListsInfo(w http.ResponseWriter, includeResolvers ...bool)
 	withAddrs := len(includeResolvers) > 0 && includeResolvers[0]
 	out.Selected = pl.SelectedList
 	for _, l := range pl.ActiveLists {
+		l.Resolvers, _ = mergeResolvers(l.Resolvers, nil)
 		entry := resolverListOut{
 			Name:     l.Name,
 			Count:    len(l.Resolvers),

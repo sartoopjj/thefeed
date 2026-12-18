@@ -108,6 +108,7 @@ func TestFindListCaseInsensitive(t *testing.T) {
 func TestSanitizeListName(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"  Home  ", "Home"},
+		{strings.Repeat("ب", 33), strings.Repeat("ب", 32)},
 		{"", ""},
 		{"   ", ""},
 		// 33 chars → trimmed to 32.

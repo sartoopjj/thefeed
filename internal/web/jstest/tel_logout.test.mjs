@@ -83,5 +83,26 @@ for (const name of ['telUseDefaultCredentials', 'telSaveCredentials']) {
   ok(name + ': no changes nothing', no.calls.length === 0 && no.st.authorized === true);
 }
 
+// Let the old requests finish parsing only after the next account signs in.
+{
+  const state = {dialogs: [], sep: {}, user: null};
+  const pending = [];
+  const reset = src.match(/function telResetData\([\s\S]*?\n}/)[0];
+  const api = new Function('telState', 'fetch', 'telPageAccount', 'telPost', 'telClearAttachments',
+    'telCloseSheet', 'telDropUploads', 'telLoadBlocked', 'telApplyPage', 'TEL_DIALOG_PAGE',
+    [reset, grab('telFetch'), grab('telAuthStatus'), grab('telPrimeFromCache')].join('\n') +
+    '\nreturn {telResetData, telAuthStatus, telPrimeFromCache};')(
+    state, async () => ({ok:true, json: () => new Promise(resolve => pending.push(resolve))}),
+    '', x => x, () => {}, () => {}, () => {}, () => {}, page => {state.dialogs = page.dialogs;}, 20);
+  const old = Promise.all([api.telAuthStatus(), api.telPrimeFromCache()]);
+  await Promise.resolve();
+  api.telResetData();
+  state.user = {id: 2};
+  for (const resolve of pending) resolve({ok:true, authorized:true, user:{id:1}, page:{dialogs:[{id:1}]}});
+  await old;
+  ok('old authorization cannot replace the next user', pending.length === 2 && state.user.id === 2);
+  ok('old cached chats cannot refill the next inbox', state.dialogs.length === 0);
+}
+
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

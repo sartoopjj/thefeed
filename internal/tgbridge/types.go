@@ -117,6 +117,7 @@ type Message struct {
 	PhotoQualities []PhotoQuality `json:"photoQualities,omitzero"`
 	MediaWidth     int            `json:"mediaWidth,omitempty"`
 	MediaHeight    int            `json:"mediaHeight,omitempty"`
+	MediaSpoiler   *bool          `json:"mediaSpoiler,omitempty"` // nil for legacy history or unrelated media
 	MediaID        int64          `json:"mediaId,string,omitempty"`
 	AlbumID        string         `json:"albumId,omitempty"` // "0" means Telegram confirmed this is not a grouped album.
 	Slides         []PhotoSlide   `json:"slides,omitempty"`
@@ -555,6 +556,8 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 		out.Media, out.MediaName, out.MediaSize = mediaOf(media)
 		out.MediaID = attachmentMediaID(media)
 		if photo, ok := media.(*tg.MessageMediaPhoto); ok {
+			spoiler := photo.Spoiler
+			out.MediaSpoiler = &spoiler
 			// A missing field in the local history belongs to an older cache.
 			out.PhotoQualities = []PhotoQuality{}
 			if p, ok := photo.Photo.(*tg.Photo); ok {
@@ -568,6 +571,8 @@ func messageFrom(m tg.MessageClass, names map[string]string) (Message, bool) {
 		}
 		// Reuse dimensions already present in history, including before download.
 		if d, ok := media.(*tg.MessageMediaDocument); ok && (out.Media == MediaVideo || out.Media == MediaGIF) {
+			spoiler := d.Spoiler
+			out.MediaSpoiler = &spoiler
 			if doc, ok := d.Document.(*tg.Document); ok {
 				for _, attr := range doc.Attributes {
 					if v, ok := attr.(*tg.DocumentAttributeVideo); ok && v.W > 0 && v.H > 0 {

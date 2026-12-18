@@ -95,7 +95,7 @@ module.exports = async function exerciseAlbums(page, jpeg, mobile) {
       const thread = telThread(telPeerKey(telState.peer));
       const base = {media:'photo', mediaSize:size, mediaWidth:144, mediaHeight:320, photoQualities:[]};
       const legacy = [{...base,id:81,mediaId:'10081',text:'Shared old caption',entities:[{type:'spoiler',offset:7,length:3}]},
-        {...base,id:82,mediaId:'10082',albumId:'0'}, {...base,id:83,mediaId:'10083'}];
+        {...base,id:82,mediaId:'10082',albumId:'0'}, {...base,id:83,mediaId:'10083',mediaSpoiler:true}];
       thread.msgs.push(...legacy, {id:84, text:'Shared slideshow caption.\n\nBody paragraph', albumId:'0',
         slides:slideIDs.map(mediaId => ({...base,mediaId}))});
       telRender();
@@ -124,6 +124,13 @@ module.exports = async function exerciseAlbums(page, jpeg, mobile) {
     assert.equal(await group.locator('.tel-album-caption .tel-spoiler.shown').count(), 1);
     assert.deepEqual(legacyStarts, []);
     await group.locator('[data-mid="83"]').getByRole('button',{name:'Download',exact:true}).click();
+    const covered = group.locator('[data-mid="83"] .tel-media-spoiler');
+    await covered.waitFor();
+    assert.equal(await group.locator('[data-mid="83"] img').count(), 0);
+    await page.evaluate(() => telSpoilerWork);
+    assert.ok(await covered.evaluate(el => el.style.getPropertyValue('--veil0').startsWith('rgb(')));
+    assert.ok(await covered.evaluate(el => !el.outerHTML.includes('blob:') && getComputedStyle(el).filter === 'none'));
+    await covered.click();
     await group.locator('[data-mid="83"] img.media-image-loaded').waitFor();
     assert.deepEqual(legacyStarts, [83]);
     assert.equal(await group.locator('[data-mid="81"] img').count(), 0);

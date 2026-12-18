@@ -364,6 +364,8 @@
           </div>
           <button class="tm-refresh" onclick="copyResolversList()" title="Copy" data-i18n-title="copy"
             data-icon="copy"></button>
+          <button class="tm-refresh" id="resolverExport" onclick="exportResolverView()" data-i18n-title="resolver_export" title="Export TXT" data-icon="download"></button>
+          <button class="tm-refresh" id="resolverMore" onclick="resolverActions()" data-i18n-title="manage_lists" title="More" data-icon="more"></button>
         </header>
         <main id="resolverContent" class="tm-content"></main>
       </div>
@@ -986,9 +988,15 @@
       <div id="resolverPanelActive" style="max-height:350px;overflow-y:auto;font-size:13px;margin-bottom:10px"></div>
       <!-- Bank resolvers panel -->
       <div id="resolverPanelBank" style="display:none">
-        <div id="resolverBankListEl" style="max-height:280px;overflow-y:auto;font-size:13px;margin-bottom:10px"></div>
+        <div class="resolver-tools">
+          <button type="button" class="tm-refresh" id="bankSearchToggle" aria-expanded="false" aria-controls="bankSearchBox" data-i18n-title="search" title="Search" data-icon="magnifier" onclick="toggleBankSearch()"></button>
+          <label class="rb-search" id="bankSearchBox" hidden><input type="search" id="bankSearch" onkeydown="if(event.key==='Escape'){event.preventDefault();event.stopPropagation();toggleBankSearch()}" data-i18n-ph="search" oninput="renderBankRows()"></label>
+          <label><input id="bankAll" type="checkbox" onchange="selectBankMatches(this.checked)"> <span data-i18n="select_all">All</span></label>
+          <button class="btn btn-primary btn-sm" id="bankTransfer" disabled onclick="transferBankSelection()"><span data-i18n="add_to_list">Add to list</span> (<span id="bankSelectedCount">0</span>)</button>
+        </div>
+        <div id="bankImport" hidden></div>
         <!-- Cleanup section -->
-        <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:6px">
+        <div id="bankCleanup" class="resolver-editor" hidden>
           <div style="font-size:13px;font-weight:600;margin-bottom:6px" data-i18n="cleanup_title">Remove Bad Resolvers
           </div>
           <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
@@ -999,23 +1007,17 @@
               style="font-size:12px;font-weight:600;min-width:36px;text-align:center">0.10</span>
           </div>
           <div id="bankCleanupPreview" style="font-size:12px;color:var(--text-dim);margin-bottom:8px"></div>
+          <button class="btn btn-flat btn-sm" onclick="this.parentNode.hidden=true" data-i18n="cancel">Cancel</button>
           <button class="btn btn-danger btn-sm" onclick="doBankCleanup()" data-i18n="remove_bad_resolvers">Remove Bad
             Resolvers</button>
         </div>
-        <!-- Add resolvers manually -->
-        <div style="border-top:1px solid var(--border);padding-top:10px;margin-top:10px">
-          <div style="font-size:13px;font-weight:600;margin-bottom:6px" data-i18n="add_resolvers">Add Resolvers</div>
-          <div style="display:flex;gap:6px">
-            <textarea id="bankAddResolvers" rows="2" placeholder="8.8.8.8&#10;1.1.1.1"
-              style="flex:1;font-family:monospace;font-size:12px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 8px"></textarea>
-            <button class="btn btn-primary btn-sm" onclick="addResolversToBank()" style="align-self:flex-end"
-              data-i18n="add">Add</button>
-          </div>
-        </div>
+        <div id="resolverBankListEl" style="max-height:280px;overflow-y:auto;font-size:13px;margin-bottom:10px"></div>
+
+
       </div>
       <div
         style="border-top:1px solid var(--border);padding-top:10px;margin-top:10px;display:flex;align-items:center;gap:8px">
-        <input type="checkbox" id="bankAutoScan" style="width:auto" checked onchange="toggleBankAutoScan()">
+        <input type="checkbox" id="bankAutoScan" checked onchange="toggleBankAutoScan()">
         <label for="bankAutoScan" style="font-size:12px;cursor:pointer" data-i18n="auto_scan">Automatic hourly resolver
           check</label>
       </div>
@@ -1056,18 +1058,14 @@
       <!-- Config section -->
       <div id="scannerConfig">
         <div class="form-group">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-            <label for="scanTargets" data-i18n="scanner_targets">IPs or CIDRs (one per line)</label>
-            <div style="display:flex;gap:4px">
-              <button class="btn btn-flat" onclick="document.getElementById('scanTargets').value='';updateScanIpCount()"
-                style="font-size:12px;padding:4px 10px"><span data-icon="delete"></span> <span data-i18n="scanner_clear_targets">Clear</span></button>
-              <button class="btn btn-flat" onclick="loadScannerPresets()" style="font-size:12px;padding:4px 10px"><img
-                  class="lion-sun-icon" src="/static/lion-sun.svg" alt=""
-                  style="height:14px;vertical-align:middle;margin-right:2px"> <span
-                  data-i18n="scanner_load_presets">Load Presets</span></button>
-            </div>
+          <label for="scanTargets" data-i18n="scanner_targets">IPs or CIDRs</label>
+          <div class="scan-target-tools">
+            <input id="scanTargetFile" type="file" accept="text/plain" hidden onchange="readResolverFile(this,document.getElementById('scanTargets'),true)">
+            <button type="button" onclick="document.getElementById('scanTargetFile').click()"><span data-icon="add"></span><span data-i18n="resolver_import">Load TXT</span></button>
+            <button type="button" onclick="loadScannerPresets()"><img class="lion-sun-icon" src="/static/lion-sun.svg" alt="" width="15"><span data-i18n="scanner_load_presets">Load Presets</span></button>
+            <button type="button" onclick="document.getElementById('scanTargets').value='';updateScanIpCount()" data-i18n-title="scanner_clear_targets" title="Clear" data-icon="delete"></button>
           </div>
-          <textarea id="scanTargets" rows="3" placeholder="5.1.0.0/16&#10;8.8.8.8&#10;1.1.1.1"
+          <textarea dir="ltr" id="scanTargets" rows="3" placeholder="5.1.0.0/16&#10;8.8.8.8&#10;1.1.1.1"
             style="width:100%;font-family:monospace;font-size:13px" oninput="updateScanIpCount()"></textarea>
           <div id="scanIpCount" style="margin-top:4px;font-size:12px;color:var(--text-dim);display:none"></div>
           <div id="scanPresetTag"
@@ -1139,7 +1137,9 @@
               <th style="padding:8px;text-align:left;width:32px"><input type="checkbox" id="scanSelectAll" checked
                   onchange="toggleScanSelectAll(this.checked)"></th>
               <th style="padding:8px;text-align:left">IP</th>
-              <th style="padding:8px;text-align:right" data-i18n="scanner_latency">ms</th>
+              <th id="scanSortLatency" aria-sort="none" style="text-align:right">
+                <button class="btn btn-flat btn-sm" onclick="sortScanByLatency()"><span data-i18n="scanner_latency">ms</span> <span class="sort-indicator">↕</span></button>
+              </th>
               <th style="padding:8px;width:36px"></th>
             </tr>
           </thead>
@@ -1153,9 +1153,10 @@
            prune individually; that path also propagates removals. -->
       <div id="scannerApplySection" style="display:none;margin-bottom:14px">
         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-outline btn-sm" onclick="exportResolvers(getSelectedScanIPs(), 'discovery')" data-icon="download" data-i18n-title="resolver_export" title="Export TXT"></button>
           <button class="btn btn-primary" style="flex:1;min-width:0;padding:10px 0;font-size:14px"
-            onclick="applyScanResults('append')">
-            <span data-i18n="scanner_append">Add to bank</span> <span id="scanAppendCount" style="opacity:.7"></span>
+            onclick="applyScanResults()">
+            <span data-i18n="resolver_destination">Choose destination</span> <span id="scanAppendCount" style="opacity:.7"></span>
           </button>
         </div>
         <div style="display:flex;gap:8px;margin-top:8px">
@@ -1163,7 +1164,7 @@
             <span data-i18n="copy">Copy</span> <span id="scanCopyCount" style="opacity:.7"></span>
           </button>
           <button class="btn btn-outline" style="flex:1;padding:8px 0;font-size:13px;font-weight:600"
-            onclick="resetScannerUI()"><span data-icon="refresh"></span> <span data-i18n="scanner_new_scan">New Scan</span></button>
+            id="scanNewBtn" onclick="resetScannerUI()"><span data-icon="refresh"></span> <span data-i18n="scanner_new_scan">New Scan</span></button>
         </div>
       </div>
 

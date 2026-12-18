@@ -61,9 +61,7 @@ build-server-dev:
 # docker-compose uses. Only the flags with no env support are passed as
 # arguments. Copy .env.example to .env and fill it in first.
 #
-# THEFEED_* are handed across the sudo boundary explicitly rather than with
-# `sudo -E`, because a default sudoers env_reset would silently drop them.
-# Each array element is a whole KEY=value line, so values with spaces survive.
+# The server reads .env after sudo. Do not pass credentials in argv.
 # Built as YOU, run as root. `sudo go run` would compile as root inside your
 # own build cache and leave root-owned files there, which then breaks every
 # later non-root build with "permission denied".
@@ -74,16 +72,15 @@ run-server: build-server-dev
 	@# `cp .env.example .env && make run-server` died on "unbound variable"
 	@# before it could even reach the --no-telegram escape below.
 	@bash -euc 'set -a; . ./.env; set +a; \
-		mapfile -t E < <(grep -E "^THEFEED_[A-Z0-9_]+=" .env); \
-		TG_ARGS=(--api-id "$${TELEGRAM_API_ID:-}" --api-hash "$${TELEGRAM_API_HASH:-}" --phone "$${TELEGRAM_PHONE:-}"); \
+		TG_ARGS=""; \
 		TG_STATE="login"; \
 		if [ -n "$${SERVER_NO_TELEGRAM:-}" ] && [ "$${SERVER_NO_TELEGRAM}" != "0" ]; then \
-			TG_ARGS=(--no-telegram); TG_STATE="off (public channels only)"; \
+			TG_ARGS="--no-telegram"; TG_STATE="off (public channels only)"; \
 		fi; \
 		echo "[run-server] $$THEFEED_DOMAIN  chat=$${THEFEED_CHAT_DOMAINS:-off}  mtproto=$${THEFEED_MTPROTO_DOMAINS:-off}  telegram=$$TG_STATE"; \
-		exec sudo env "$${E[@]}" $(BUILD_DIR)/$(BINARY_SERVER)-dev \
+		exec sudo $(BUILD_DIR)/$(BINARY_SERVER)-dev --env-file .env \
 			--listen "$${LISTEN:-0.0.0.0:53}" \
-			"$${TG_ARGS[@]}" \
+			$$TG_ARGS \
 			--channels "$${CHANNELS:-}" \
 			--private-channels "$${PRIVATE_CHANNELS:-}" \
 			--x-accounts "$${X_ACCOUNTS:-}"'
@@ -117,10 +114,9 @@ define server_cmd
 	@# `cp .env.example .env && make run-server` died on "unbound variable"
 	@# before it could even reach the --no-telegram escape below.
 	@bash -euc 'set -a; . ./.env; set +a; \
-		mapfile -t E < <(grep -E "^THEFEED_[A-Z0-9_]+=" .env); \
 		BIN=$(BUILD_DIR)/$(BINARY_SERVER)-dev; DD="$${DATA_DIR:-./data}"; \
-		env "$${E[@]}" "$$BIN" --data-dir "$$DD" $(1) 2>/dev/null \
-			|| sudo env "$${E[@]}" "$$BIN" --data-dir "$$DD" $(1)'
+		"$$BIN" --env-file .env --data-dir "$$DD" $(1) 2>/dev/null \
+			|| sudo "$$BIN" --env-file .env --data-dir "$$DD" $(1)'
 endef
 
 # The thefeed:// import URI for clients (server public key + bootstrap resolvers).

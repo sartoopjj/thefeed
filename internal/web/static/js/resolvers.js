@@ -8,11 +8,15 @@
 
 var rlState = { lists: [], selected: '' };
 
+var resolverListRequest = 0;
 async function loadResolverLists() {
+  var request = ++resolverListRequest;
   try {
     var r = await fetch('/api/resolvers/lists');
     if (!r.ok) { renderResolverTabs(); return; }
-    rlState = await r.json();
+    var data = await r.json();
+    if (request !== resolverListRequest) return;
+    rlState = data;
     renderResolverTabs();
   } catch (e) { renderResolverTabs(); }
 }
@@ -149,7 +153,8 @@ async function selectResolverList(name) {
       return;
     }
     rlState = await r.json();
-    switchResolverTab('active'); // also re-renders tabs
+    if (typeof resolverView === 'undefined' || resolverView === 'active') switchResolverTab('active');
+    else renderResolverTabs();
     try { if (typeof _fetchActiveBoard === 'function') _fetchActiveBoard(); } catch (e) { }
     try { if (typeof refreshResolversBadge === 'function') refreshResolversBadge(); } catch (e) { }
     try { await doRefresh(false); } catch (e) { }

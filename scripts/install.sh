@@ -746,6 +746,8 @@ setup_config() {
         echo -e "${red}Enter 1 or 2${plain}"
     done
 
+    # Restrict the file before writing even on the first install.
+    (umask 077; touch "$DATA_DIR/thefeed.env") && chmod 600 "$DATA_DIR/thefeed.env" || return 1
     local api_id="" api_hash="" phone="" listen_addr=""
     if [[ "$mode_in" == "1" ]]; then
         api_id="0"
@@ -891,12 +893,7 @@ telegram_login() {
 
     "$INSTALL_DIR/thefeed-server" \
         --login-only \
-        --data-dir "$DATA_DIR" \
-        --domain "$THEFEED_DOMAIN" \
-        --key "$THEFEED_KEY" \
-        --api-id "$TELEGRAM_API_ID" \
-        --api-hash "$TELEGRAM_API_HASH" \
-        --phone "$TELEGRAM_PHONE"
+        --data-dir "$DATA_DIR"
     local rc=$?
 
     if [[ $rc -ne 0 ]]; then
@@ -926,8 +923,8 @@ install_service() {
     if [[ "${THEFEED_ALLOW_MANAGE:-}" == "1" ]]; then
         extra_flags="${extra_flags} --allow-manage"
     fi
-    # All --dns-media-* and --github-relay-* settings come from THEFEED_*
-    # env vars, so the binary picks them up via EnvironmentFile alone.
+    # Keep secrets in EnvironmentFile. Expanding them in ExecStart exposes
+    # their values in the process list.
 
     cat > "$SERVICE_FILE" <<SVCEOF
 [Unit]
@@ -942,12 +939,7 @@ EnvironmentFile=${DATA_DIR}/thefeed.env
 ExecStart=${INSTALL_DIR}/thefeed-server \\
     --data-dir ${DATA_DIR} \\
     --domain \${THEFEED_DOMAIN} \\
-    --key \${THEFEED_KEY} \\
     --x-accounts ${DATA_DIR}/x_accounts.txt \\
-    --x-rss-instances \${THEFEED_X_RSS_INSTANCES} \\
-    --api-id \${TELEGRAM_API_ID} \\
-    --api-hash \${TELEGRAM_API_HASH} \\
-    --phone \${TELEGRAM_PHONE} \\
     --listen \${THEFEED_LISTEN} ${extra_flags}
 
 Restart=on-failure
@@ -1075,7 +1067,7 @@ install_thefeed() {
     # Download
     download_binary "$version"
 
-    setup_config
+    setup_config || exit 1
     while IFS= read -r v; do
         unset "$v"
     done < <(env | awk -F= '/^THEFEED_|^TELEGRAM_/{print $1}')
@@ -1138,9 +1130,7 @@ show_config() {
     # --print-config loads/generates the signing key under --data-dir and
     # prints thefeed://domain/key?sk=<pubkey>&r=<bootstrap resolvers>.
     "$INSTALL_DIR/thefeed-server" --print-config \
-        --data-dir "$DATA_DIR" \
-        --domain "$THEFEED_DOMAIN" \
-        --key "$THEFEED_KEY"
+        --data-dir "$DATA_DIR"
     echo ""
     echo -e "${yellow}Share this URI so others can import your feed.${plain}"
     echo -e "${red}⚠ It contains your passphrase — anyone with it can read this feed.${plain}"

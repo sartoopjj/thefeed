@@ -3,10 +3,7 @@
 # ============================================================
 # Build:  docker compose build
 # Run:    docker compose up -d
-# Login:  docker compose run -it --rm server --login-only \
-#           --data-dir /data --domain $THEFEED_DOMAIN \
-#           --key $THEFEED_KEY --api-id $TELEGRAM_API_ID \
-#           --api-hash $TELEGRAM_API_HASH --phone $TELEGRAM_PHONE
+# Login: docker compose run -it --rm server --login-only --data-dir /data
 # ============================================================
 
 # ---- Stage 1: Build ----

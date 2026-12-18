@@ -1,5 +1,10 @@
 // ===== SCANNER =====
 var scanPollTimer = null;
+var scanPollSerial = 0, scanPollApplied = 0;
+function invalidateScannerPolls() {
+  scanPollApplied = ++scanPollSerial;
+}
+var scanSortDirection = 0;
 var scanLastResults = []; // cache for selection
 var scannerActivePreset = ''; // server-side preset name (e.g. 'default')
 var scannerPresetIpCount = 0; // IP count from preset
@@ -14,7 +19,7 @@ function countCIDRIPs(text) {
     if (slash !== -1) {
       var prefix = parseInt(line.substring(slash + 1));
       if (prefix >= 0 && prefix <= 32) total += (1 << (32 - prefix)) >>> 0;
-    } else if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(line)) {
+    } else if (/^[a-z0-9.:[\]-]+$/i.test(line)) {
       total += 1;
     }
   }
@@ -134,6 +139,7 @@ async function startScan() {
   if (!targets.length && !scannerActivePreset) { showToast(t('scanner_targets')); return }
   // Clear stale results from previous scan.
   scanLastResults = [];
+  document.getElementById('scanSelectAll').checked = true;
   document.getElementById('scanResultsBody').innerHTML = '';
   document.getElementById('scannerApplySection').style.display = 'none';
   var body = {
@@ -149,6 +155,7 @@ async function startScan() {
   try {
     var r = await fetch('/api/scanner/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!r.ok) { showToast(await r.text() || 'Failed to start'); return }
+    invalidateScannerPolls();
     showScanRunning();
     startScanPolling();
   } catch (e) { showToast(e.message) }
@@ -156,8 +163,9 @@ async function startScan() {
 
 async function stopScan() {
   try { await fetch('/api/scanner/stop', { method: 'POST' }) } catch (e) { }
-  if (scanPollTimer) { clearInterval(scanPollTimer); scanPollTimer = null }
-  setTimeout(pollScannerOnce, 300);
+  // Keep the timer until a completed status arrives, even if this read fails.
+  invalidateScannerPolls();
+  await pollScannerOnce();
 }
 
 async function toggleScanPause() {
@@ -165,6 +173,7 @@ async function toggleScanPause() {
   var isPaused = btn.dataset.paused === '1';
   try {
     await fetch('/api/scanner/' + (isPaused ? 'resume' : 'pause'), { method: 'POST' });
+    invalidateScannerPolls();
     pollScannerOnce();
   } catch (e) { }
 }
@@ -208,12 +217,14 @@ function showScanIdle() {
 }
 
 function resetScannerUI() {
+  invalidateScannerPolls();
   showScanIdle();
   document.getElementById('scannerAboutFull').style.display = 'none';
   document.getElementById('scannerAboutShort').querySelector('a').style.display = '';
 }
 
 function showScanDone(progress) {
+  document.getElementById('scanNewBtn').hidden = false;
   document.getElementById('scannerConfig').style.display = 'none';
   document.getElementById('scannerProgressSection').style.display = '';
   document.getElementById('scannerResults').style.display = '';
@@ -239,6 +250,9 @@ function getSelectedScanIPs() {
 
 function updateScanSelectedCount() {
   var n = getSelectedScanIPs().length;
+  var all = document.getElementById('scanSelectAll');
+  all.checked = n > 0 && n === scanLastResults.length;
+  all.indeterminate = n > 0 && !all.checked;
   var label = '(' + n + ')';
   var el1 = document.getElementById('scanAppendCount');
   var el3 = document.getElementById('scanCopyCount');
@@ -272,7 +286,39 @@ function renderScanProgress(p) {
 
   // Render results table
   var results = p.results || [];
+  // Keep keyboard focus and checkbox state on unchanged paused polls.
+  var unchanged = results.length === scanLastResults.length &&
+    results.every((row, i) => row.ip === scanLastResults[i].ip && row.latencyMs === scanLastResults[i].latencyMs);
+  if (!unchanged) renderScanRows(results);
+  updateScanSelectedCount();
+
+  if (p.state === 'done') {
+    showScanDone(p);
+  } else if (p.state === 'running' || p.state === 'paused') {
+    showScanRunning();
+    if (p.state === 'paused') {
+      document.getElementById('scannerApplySection').style.display = '';
+      document.getElementById('scanNewBtn').hidden = true;
+    }
+  }
+}
+
+function sortScanByLatency() {
+  scanSortDirection = scanSortDirection === 1 ? -1 : 1;
+  var header = document.getElementById('scanSortLatency');
+  header.setAttribute('aria-sort', scanSortDirection === 1 ? 'ascending' : 'descending');
+  header.querySelector('.sort-indicator').textContent = scanSortDirection === 1 ? '↑' : '↓';
+  renderScanRows(scanLastResults);
+  updateScanSelectedCount();
+}
+
+function renderScanRows(results) {
+  var excluded = new Set(Array.from(document.querySelectorAll('.scan-select-cb:not(:checked)'), cb => cb.dataset.ip));
   scanLastResults = results;
+  if (scanSortDirection) results = results.slice().sort(function (a, b) {
+    if (a.latencyMs == null || b.latencyMs == null) return Number(a.latencyMs == null) - Number(b.latencyMs == null);
+    return scanSortDirection * (a.latencyMs - b.latencyMs);
+  });
   var body = document.getElementById('scanResultsBody');
   body.innerHTML = '';
   for (var i = 0; i < results.length; i++) {
@@ -283,18 +329,10 @@ function renderScanProgress(p) {
       '<td style="padding:8px;font-family:monospace;font-size:13px">' + esc(r.ip) + '</td>' +
       '<td style="padding:8px;text-align:right;font-size:13px;color:var(--text-dim)">' + (r.latencyMs != null ? Math.round(r.latencyMs) + 'ms' : '-') + '</td>' +
       '<td style="padding:4px 8px"><button class="btn btn-flat" style="font-size:12px;padding:4px 8px;min-width:0" onclick="navigator.clipboard.writeText(\'' + jsStr(r.ip) + '\');showToast(t(\'copied\'))">' + icon('copy') + '</button></td>';
+    if (excluded.has(r.ip)) tr.querySelector('input').checked = false;
     body.appendChild(tr);
   }
 
-  if (p.state === 'done') {
-    showScanDone(p);
-  } else if (p.state === 'running' || p.state === 'paused') {
-    showScanRunning();
-    if (p.state === 'paused') {
-      document.getElementById('scanPauseBtn').textContent = t('scanner_resume');
-      document.getElementById('scanPauseBtn').dataset.paused = '1';
-    }
-  }
 }
 
 function startScanPolling() {
@@ -303,10 +341,13 @@ function startScanPolling() {
 }
 
 async function pollScannerOnce() {
+  var serial = ++scanPollSerial;
   try {
     var r = await fetch('/api/scanner/progress');
     if (!r.ok) return;
     var p = await r.json();
+    if (serial <= scanPollApplied) return;
+    scanPollApplied = serial;
     if (p.state === 'running' || p.state === 'paused') {
       renderScanProgress(p);
       if (!scanPollTimer) startScanPolling();
@@ -324,19 +365,12 @@ async function pollScannerOnce() {
   } catch (e) { }
 }
 
-async function applyScanResults(mode) {
+async function applyScanResults() {
   var ips = getSelectedScanIPs();
-  if (!ips.length) { showToast(t('scanner_no_results')); return }
-  try {
-    var r = await fetch('/api/scanner/apply', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ resolvers: ips, mode: mode, profileId: document.getElementById('scanProfile').value })
-    });
-    if (!r.ok) { showToast(await r.text() || 'Failed'); return }
-    showToast(t('scanner_applied'));
-    await loadProfiles();
-  } catch (e) { showToast(e.message) }
+  if (!ips.length) return showToast(t('scanner_no_results'));
+  var profile = document.getElementById('scanProfile').value;
+  var name = await chooseResolverDestination(true);
+  if (name !== null && await submitResolvers(name, ips, profile)) await loadProfiles();
 }
 
 function copySelectedScanResults() {

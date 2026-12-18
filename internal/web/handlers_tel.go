@@ -93,7 +93,8 @@ type telHub struct {
 	signOuts uint64
 	// wipes counts cache wipes. A call that was on the tunnel across one
 	// carries the previous account's data and must not be written back.
-	wipes atomic.Uint64
+	wipes  atomic.Uint64
+	authMu sync.Mutex // serializes status results with session wipes
 	// wantBlocked asks the refresh behind the current answer to re-read the
 	// blocklist: a person's chat was opened, or refreshed by hand.
 	wantBlocked atomic.Bool
@@ -1164,6 +1165,12 @@ func randomID() int64 { return rand.Int63() }
 
 // telWipeSession deletes the stored auth key.
 func (h *telHub) wipeSession() error {
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	return h.wipeSessionLocked()
+}
+
+func (h *telHub) wipeSessionLocked() error {
 	// The conversations belong to the account being signed out of. Leaving
 	// them would show one person's chats to whoever signs in next.
 	h.wipes.Add(1)
@@ -1171,6 +1178,11 @@ func (h *telHub) wipeSession() error {
 	h.adsMu.Lock()
 	h.ads = nil
 	h.adsMu.Unlock()
+	// A new login can reuse this hub without rebuilding the watcher.
+	h.mu.Lock()
+	h.unread, h.unreadSeen = 0, false
+	h.resyncedChannels = nil
+	h.mu.Unlock()
 	h.forgetResume()
 	h.rememberAuthorized(false)
 	err := os.Remove(h.sessionFile().Path)

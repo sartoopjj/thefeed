@@ -489,15 +489,17 @@ func (s *Server) handleTelAuth(w http.ResponseWriter, r *http.Request) {
 			// exists but is useless, and keeping it would send the user round
 			// this loop again on the next start.
 			if isUnregisteredKey(err) {
-				h.rememberAuthorized(false)
-				_ = h.wipeSession()
+				h.applyAuthStatus(gen, false, true)
 			}
 			telFail(w, h, err)
 			return
 		}
 		// A confirmed answer, remembered: a later connection drop must not be
 		// mistaken for a logout.
-		h.rememberAuthorized(st.Authorized)
+		if !h.applyAuthStatus(gen, st.Authorized, false) {
+			telFail(w, h, errTelAccountGone)
+			return
+		}
 		resp := map[string]any{"ok": true, "authorized": st.Authorized}
 		if st.Authorized && st.User != nil {
 			h.rememberIdentity(telIdentity{
@@ -730,6 +732,7 @@ func (s *Server) handleTelDialogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	gen := h.wipes.Load()
 	var page *tgbridge.DialogPage
 	err := h.withBridge(ctx, func(b *tgbridge.Bridge) error {
 		var e error
@@ -750,29 +753,20 @@ func (s *Server) handleTelDialogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.setErr(nil)
-	// Only a first page replaces the list; a later one would truncate what it
-	// was extending.
-	if page != nil {
-		// Telegram said whether another page follows. A page that does not
-		// fill the limit IS the end of the list, and that is the only end
-		// marker worth keeping: the dialog COUNT includes rows this client
-		// drops, so it can never be reached. A first page that ends the list
-		// also completes it -- an account with fewer conversations than one
-		// page has no second page to ask for.
+	if page != nil && !h.applySessionResult(gen, func() {
 		h.store().SetDialogsComplete(!page.More)
+		cache := h.store()
+		cache.MergeDialogs(page.Dialogs)
+		if firstPage {
+			h.reconcileCompleteDialogs(page)
+			cache.SettlePins(page.Dialogs)
+			cache.SetDialogTotal(page.TotalKnown)
+		}
+	}) {
+		telFail(w, h, errTelAccountGone)
+		return
 	}
 	if page != nil && firstPage {
-		// Merged for the same reason as the resync: this is the FIRST page of
-		// a longer list, not the list. Replacing with it dropped every row
-		// past the fortieth each time the list was refreshed -- the pages the
-		// user had asked for, gone. Conversations that really are over are
-		// removed by the Gone path instead, which Telegram reports outright.
-		h.store().MergeDialogs(page.Dialogs)
-		h.reconcileCompleteDialogs(page)
-		h.store().SettlePins(page.Dialogs)
-		// Telegram's count of the whole list, kept so the cached answer can
-		// still tell a partial list from a complete one on the next start.
-		h.store().SetDialogTotal(page.TotalKnown)
 		// The list we just read IS a sync point, so record where the update
 		// stream had got to. Without this the cursor stayed at zero, every
 		// later poll had to resync from the whole list, and the cheap
@@ -784,14 +778,13 @@ func (s *Server) handleTelDialogs(w http.ResponseWriter, r *http.Request) {
 				st, err = b.State(ctx)
 				return err
 			}); e == nil {
-				h.store().SetCursor(st)
+				h.applySessionResult(gen, func() { h.store().SetCursor(st) })
 			}
 		}
-	} else if page != nil {
-		// A later page, which the user asked for with "load more chats". It
-		// cost a page of DNS queries, so it is kept: without this the next
-		// start was back to the first forty rows and the press was wasted.
-		h.store().MergeDialogs(page.Dialogs)
+	}
+	if gen != h.wipes.Load() {
+		telFail(w, h, errTelAccountGone)
+		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "page": page})
 }
@@ -868,6 +861,7 @@ func (s *Server) handleTelHistory(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), telCallTimeout)
 	defer cancel()
 	key := telCacheKey(peer)
+	gen := h.wipes.Load()
 	var page tgbridge.HistoryPage
 	err := h.withBridge(ctx, func(b *tgbridge.Bridge) error {
 		var e error
@@ -905,8 +899,16 @@ func (s *Server) handleTelHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": true, "gone": true})
 		return
 	}
-	h.store().MergeThread(key, page.Messages)
-	writeJSON(w, map[string]any{"ok": true, "messages": page.Messages, "deleted": h.store().Deleted(key)})
+	var deleted []int
+	if !h.applySessionResult(gen, func() {
+		cache := h.store()
+		cache.MergeThread(key, page.Messages)
+		deleted = cache.Deleted(key)
+	}) {
+		telFail(w, h, errTelAccountGone)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "messages": page.Messages, "deleted": deleted})
 }
 
 // handleTelSend sends a text message.

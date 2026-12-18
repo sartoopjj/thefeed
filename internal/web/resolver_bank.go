@@ -1,6 +1,8 @@
 package web
 
 import (
+	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -38,24 +40,65 @@ func (s *Server) migrateResolverBank() {
 	}
 }
 
-// addToBank adds resolvers to the shared bank (deduplicated, normalized with :53).
-func addToBank(pl *ProfileList, resolvers []string) int {
+// Keep first-seen order and support legacy DNS hostnames as well as IPs.
+func resolverAddress(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if ip, err := netip.ParseAddr(raw); err == nil {
+		return netip.AddrPortFrom(ip, 53).String()
+	}
+	if ap, err := netip.ParseAddrPort(raw); err == nil && ap.Port() != 0 {
+		return ap.String()
+	}
+	host, port, explicit := strings.Cut(raw, ":")
+	if !explicit {
+		port = "53"
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 || host == "" {
+		return ""
+	}
+	if strings.Trim(host, "0123456789.") == "" {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return ""
+		}
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return ""
+		}
+	}
+	for _, c := range host {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+			return ""
+		}
+	}
+	return strings.ToLower(host) + ":" + strconv.Itoa(int(n))
+}
+
+func mergeResolvers(existing, incoming []string) ([]string, int) {
 	seen := make(map[string]bool)
-	for _, r := range pl.ResolverBank {
-		seen[r] = true
-	}
-	added := 0
-	for _, r := range resolvers {
-		addr := r
-		if !strings.Contains(addr, ":") {
-			addr += ":53"
-		}
-		if !seen[addr] {
-			seen[addr] = true
-			pl.ResolverBank = append(pl.ResolverBank, addr)
-			added++
+	var out []string
+	appendUnique := func(values []string, legacy bool) {
+		for _, raw := range values {
+			addr := resolverAddress(raw)
+			if addr == "" && legacy {
+				addr = strings.TrimSpace(raw)
+			}
+			if addr != "" && !seen[addr] {
+				seen[addr] = true
+				out = append(out, addr)
+			}
 		}
 	}
+	appendUnique(existing, true)
+	before := len(out)
+	appendUnique(incoming, false)
+	return out, len(out) - before
+}
+
+func addToBank(pl *ProfileList, resolvers []string) int {
+	bank, added := mergeResolvers(pl.ResolverBank, resolvers)
+	pl.ResolverBank = bank
 	return added
 }
 

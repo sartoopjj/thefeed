@@ -283,3 +283,27 @@ func (h *telHub) broadcastBlockUpdate() {
 	}
 	h.s.broadcast("event: update\ndata: " + strconv.Quote(event) + "\n\n")
 }
+
+// applyAuthStatus rejects late replies, including an unregistered key error
+// from an old session that would otherwise wipe a subsequent login.
+func (h *telHub) applyAuthStatus(gen uint64, authorized, unregistered bool) bool {
+	return h.applySessionResult(gen, func() {
+		if unregistered {
+			_ = h.wipeSessionLocked()
+		} else {
+			h.rememberAuthorized(authorized)
+		}
+	})
+}
+
+// Logout can race the gap between a successful RPC and committing its result.
+// Only serialize local writes with session wipes, never a network call.
+func (h *telHub) applySessionResult(gen uint64, commit func()) bool {
+	h.authMu.Lock()
+	defer h.authMu.Unlock()
+	if gen != h.wipes.Load() {
+		return false
+	}
+	commit()
+	return true
+}

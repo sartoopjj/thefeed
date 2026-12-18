@@ -528,8 +528,8 @@ function showConfirmDialog(msg, yesText, noText) {
 // null when dismissed.
 function showChoiceDialog(opts) {
   return new Promise(function (resolve) {
-    var overlay = document.createElement('div');
-    overlay.className = 'modal-overlay active';
+    var overlay = document.createElement('dialog');
+    overlay.className = 'resolver-dialog';
     overlay.style.zIndex = '99990'; // above full-screen views (see showConfirmDialog)
     var h = '<div class="modal choice-modal">';
     if (opts.title) h += '<h2 class="choice-title">' + esc(opts.title) + '</h2>';
@@ -537,14 +537,34 @@ function showChoiceDialog(opts) {
     (opts.items || []).forEach(function (it, i) {
       var on = it.value === opts.value;
       h += '<button type="button" class="choice-row' + (on ? ' on' : '') + '" data-i="' + i + '">'
+        + (it.glyph ? '<span class="resolver-action-icon">' + icon(it.glyph) + '</span>' : '')
         + '<span class="choice-text"><span class="choice-label" dir="auto">' + esc(it.label) + '</span>'
         + (it.sub ? '<span class="choice-sub" dir="ltr">' + esc(it.sub) + '</span>' : '')
         + '</span>' + (on ? '<span class="choice-check">' + icon('check') + '</span>' : '') + '</button>';
     });
-    h += '</div></div>';
+    h += '</div><button class="btn btn-flat choice-cancel">' + esc(t('cancel')) + '</button></div>';
     overlay.innerHTML = h;
     document.body.appendChild(overlay);
-    function done(v) { overlay.remove(); resolve(v); }
+    function dismiss() { done(null); }
+    function done(v) {
+      window.removeEventListener('popstate', dismiss);
+      document.removeEventListener('keydown', onKey, true);
+      if (overlay.open && overlay.close) overlay.close();
+      overlay.remove();
+      resolve(v);
+    }
+    function onKey(e) {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      e.preventDefault();
+      dismiss();
+    }
+    if (overlay.showModal) overlay.showModal();
+    else overlay.setAttribute('open', '');
+    window.addEventListener('popstate', dismiss);
+    document.addEventListener('keydown', onKey, true);
+    overlay.oncancel = dismiss;
+    overlay.querySelector('.choice-cancel').onclick = dismiss;
     overlay.onclick = function (e) {
       var row = e.target.closest('.choice-row');
       if (row) done(opts.items[+row.dataset.i].value);

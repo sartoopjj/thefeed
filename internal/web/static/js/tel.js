@@ -240,15 +240,23 @@ var telPageAccount = typeof location === 'undefined' ? '' :
   (new URLSearchParams(location.search).get('telAccount') || '');
 
 async function telFetch(url, opts, raw) {
+  // A new login can reuse this page and account slot while a reply is in flight.
+  var generation = telState.sessionGeneration;
   if (telPageAccount && telPageAccount !== 'primary') {
     var headers = new Headers(opts && opts.headers);
     headers.set('X-Tel-Account', telPageAccount);
     opts = Object.assign({}, opts, { headers: headers });
   }
   var r = await fetch(url, opts);
-  if (raw) return r;
-  if (!r.ok) throw new Error('http ' + r.status);
-  return r.json();
+  if (!raw && !r.ok) throw new Error('http ' + r.status);
+  var result = raw ? r : await r.json();
+  if (generation !== telState.sessionGeneration) {
+    if (raw && r.body) r.body.cancel().catch(function () {});
+    var stale = new Error('Session changed');
+    stale.name = 'AbortError';
+    throw stale;
+  }
+  return result;
 }
 
 // telReason translates a failure. tel_err_generic means the backend did not
@@ -621,6 +629,7 @@ async function telRefreshInfo() {
     telState.info = await telFetch('/api/tel/info');
     if (telState.info.reason) telState.error = telT(telState.info.reason);
   } catch (e) {
+    if (e && e.name === 'AbortError') return;
     // The backend is gone (restarted, or still starting). Keeping the last
     // answer would leave the page on a screen whose connection no longer
     // exists, where every button fails with "not connected".
@@ -813,6 +822,15 @@ window.telRecheck = telRecheck;
 
 // telResetData clears everything derived from one account.
 function telResetData() {
+  telState.sessionGeneration = (telState.sessionGeneration || 0) + 1;
+  Object.keys(telState.sep).forEach(function (key) { clearTimeout(telState.sep[key].timer); });
+  telState.sep = {};
+  telState.sepScroll = '';
+  telState.reply = null;
+  telState.search = '';
+  telState.searchIn = '';
+  telState.lastProgress = null;
+  telState.opTitle = '';
   telClearAttachments();
   telCloseSheet();
   telState.dialogs = [];
@@ -1102,6 +1120,7 @@ async function telLogout() {
   // The account leaving this device is what matters: say so at once, abandon
   // whatever is in flight, and wipe over loopback -- no DNS link needed.
   telHistAbort();
+  if (telState.info) telState.info.hasSession = false;
   telState.authorized = false;
   telState.user = null;
   telState.codeHash = '';
@@ -2001,6 +2020,8 @@ function telMergeMessages(th, msgs, live) {
   if (!th.statsAt) th.statsAt = {};
   msgs.forEach(function (m) {
     if (th.deleted && th.deleted.has(m.id)) return;
+    // Pre-spoiler history cannot establish that the cached bytes are safe to show.
+    if (!live && m.mediaSpoiler == null && /^(photo|video|gif)$/.test(m.media)) m.mediaSpoiler = null;
     if (live) th.statsAt[m.id] = now;
     var old = have[m.id];
     if (old) {
@@ -2023,6 +2044,12 @@ function telMergeMessages(th, msgs, live) {
           (m.mediaWidth !== old.mediaWidth || m.mediaHeight !== old.mediaHeight)) {
         old.mediaWidth = m.mediaWidth;
         old.mediaHeight = m.mediaHeight;
+        th.edited = (th.edited || 0) + 1;
+      }
+      if (typeof m.mediaSpoiler === 'boolean' && m.mediaId === old.mediaId &&
+          (m.editDate || 0) >= (old.editDate || 0) && m.mediaSpoiler !== old.mediaSpoiler &&
+          (live || m.mediaSpoiler || old.mediaSpoiler == null)) {
+        old.mediaSpoiler = m.mediaSpoiler;
         th.edited = (th.edited || 0) + 1;
       }
       if (m.photoQualities && m.mediaId === old.mediaId && (m.editDate || 0) >= (old.editDate || 0) &&
@@ -2061,7 +2088,7 @@ function telMergeMessages(th, msgs, live) {
       // An edit, or Telegram's copy of a message we only knew from our send.
       if (old.sent || replaced || (m.editDate || 0) > (old.editDate || 0)) {
         // Omitted fields on the replacement must not leave the previous attachment visible.
-        ['media', 'mediaId', 'mediaName', 'mediaSize', 'mediaWidth', 'mediaHeight', 'photoQualities', 'slides', 'albumId', 'entities'].forEach(function (field) {
+        ['media', 'mediaId', 'mediaName', 'mediaSize', 'mediaWidth', 'mediaHeight', 'mediaSpoiler', 'photoQualities', 'slides', 'albumId', 'entities'].forEach(function (field) {
           if (!(field in m)) delete old[field];
         });
         var views = old.views, reactions = old.reactions;
@@ -4304,7 +4331,7 @@ function telClearAttachments() {
 function telAttachmentMatches(entry, peer, m) {
   var resolvedSticker = entry && m && entry.media === 'sticker' && m.mediaId && entry.resolvedMediaId === m.mediaId;
   return entry && telCanGetAttachment(peer, m) && entry.account === telPageAccount &&
-    entry.peer === telPeerKey(peer) && entry.media === m.media &&
+    entry.peer === telPeerKey(peer) && entry.media === m.media && entry.mediaSpoiler === m.mediaSpoiler &&
     (entry.mediaId === m.mediaId || resolvedSticker) &&
     (entry.editDate || 0) === (m.editDate || 0) &&
     (entry.filename === m.mediaName || resolvedSticker) &&
@@ -4328,7 +4355,7 @@ function telSyncAttachments(pane) {
     var m = telFindAttachment(id, messages);
     if (telAttachments.has(id) || !telCanGetAttachment(telState.peer, m)) return;
     var entry = { id: id, msgId: m.id, slideId: m.slideId, peer: telPeerKey(telState.peer), account: telPageAccount,
-      media: m.media, mediaId: m.mediaId, editDate: m.editDate, size: m.mediaSize, filename: m.mediaName, phase: 'checking' };
+      media: m.media, mediaSpoiler: m.mediaSpoiler, mediaId: m.mediaId, editDate: m.editDate, size: m.mediaSize, filename: m.mediaName, phase: 'checking' };
     var remembered = telThread(entry.peer).photoQuality;
     var choice = remembered && remembered.get(entry.id);
     var quality = choice && choice.mediaId === m.mediaId &&
@@ -4349,6 +4376,44 @@ function telSyncAttachments(pane) {
   });
 }
 
+function telMediaCovered(entry) {
+  return entry.phase === 'ready' && !entry.revealed &&
+    (entry.mediaSpoiler === true || entry.mediaSpoiler === null);
+}
+
+// A covered photo contributes only four averaged colors. Never put its
+// original URL in the DOM or run a full-size blur on every scroll frame.
+var telSpoilerWork = Promise.resolve();
+function telSpoilerColors(entry, m) {
+  if (entry.media !== 'photo' || entry.spoilerSample === entry.url ||
+      !entry.blob || entry.blob.type !== 'image/jpeg' || entry.blob.size > 2 * 1024 * 1024 ||
+      !(m.mediaWidth * m.mediaHeight <= 4000000) || typeof createImageBitmap !== 'function') return;
+  var blob = entry.blob;
+  entry.spoilerSample = entry.url;
+  entry.spoilerColors = '';
+  telSpoilerWork = telSpoilerWork.then(async function () {
+    if (!telAttachmentActive(entry) || !telMediaCovered(entry) || entry.blob !== blob) return;
+    var bitmap = await createImageBitmap(blob, {resizeWidth:2, resizeHeight:2, resizeQuality:'high'});
+    try {
+      if (bitmap.width !== 2 || bitmap.height !== 2 || !telAttachmentActive(entry) ||
+          !telMediaCovered(entry) || entry.blob !== blob) return;
+      var canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 2;
+      var ctx = canvas.getContext('2d');
+      ctx.drawImage(bitmap, 0, 0);
+      var rgba = ctx.getImageData(0, 0, 2, 2).data;
+      var colors = '';
+      for (var i = 0; i < 4; i++) {
+        colors += '--veil' + i + ':rgb(' + rgba[i*4] + ',' + rgba[i*4+1] + ',' + rgba[i*4+2] + ');';
+      }
+      entry.spoilerColors = colors;
+      var card = document.getElementById(telAttachmentDOMID(entry.id));
+      var veil = card && card.querySelector('.tel-media-spoiler');
+      if (veil) veil.style.cssText = colors;
+    } finally { if (bitmap.close) bitmap.close(); }
+  }).catch(function () { /* Keep the opaque fallback on older WebViews. */ });
+}
+
 function telAttachmentHTML(m, peer) {
   var key = telAttachmentKey(m);
   var entry = telAttachments.get(key);
@@ -4362,7 +4427,7 @@ function telAttachmentHTML(m, peer) {
   var card = '<div id="' + telAttachmentDOMID(key) + '" data-tel-attachment="' + key +
     '" class="tel-attachment media-card media-' + (image ? 'image' : 'file') + (m.media === 'sticker' ? ' tel-sticker-card' : '') + (loading ? ' downloading' : '') + '">';
   function button(action, label, glyph, css, content) {
-    var title = telAttrQ(telT(label));
+    var title = telAttrQ(action === 'reveal' ? label : telT(label));
     return '<button type="button" class="' + css + '" aria-label="' + title + '" title="' + title +
       '" onclick="event.stopPropagation();telAttachmentAction(' + telAttachmentArg(key) + ',\'' + action + '\')">' +
       (content || icon(glyph)) + '</button>';
@@ -4377,6 +4442,15 @@ function telAttachmentHTML(m, peer) {
   var videoClass = 'tel-inline-player tel-video-preview' + sizeClass + (m.media === 'videonote' ? ' tel-video-note' : '');
   if (phase === 'ready') {
     actions = '';
+    if (telMediaCovered(entry)) {
+      var reveal = telIsFa() ? 'نمایش رسانه' : 'Reveal media';
+      if (entry.media === 'photo' && typeof telSpoilerColors === 'function') telSpoilerColors(entry, m);
+      var veil = '<span class="tel-veil-label">' + icon('eyeOff') + telEsc(reveal) + '</span>';
+      var cover = button('reveal', reveal, '', 'tel-media-spoiler tel-sized-media', veil);
+      if (entry.spoilerColors && entry.spoilerSample === entry.url)
+        cover = cover.replace('<button ', '<button style="' + entry.spoilerColors + '" ');
+      return card + cover + '</div>';
+    }
     detail = telEsc(telFmtBytes(entry.blob.size));
     if (m.media === 'sticker' && typeof telStickerReadyHTML === 'function') {
       var sticker = telStickerReadyHTML(entry, m);
@@ -4587,6 +4661,7 @@ function telPreparePhotoDownload(entry, m, quality) {
   if ((entry.quality || '') === chosen) return entry;
   telDropAttachment(entry.id);
   var next = { id: entry.id, msgId: entry.msgId, slideId: entry.slideId, peer: entry.peer, account: entry.account, media: entry.media,
+    mediaSpoiler: entry.mediaSpoiler, revealed: entry.revealed,
     mediaId: entry.mediaId, editDate: entry.editDate, size: entry.size, filename: entry.filename,
     phase: 'idle', quality: chosen, requestSize: quality.size, explicitPhotoQuality: entry.explicitPhotoQuality };
   telAttachments.set(next.id, next);
@@ -4644,6 +4719,13 @@ function telOpenAttachmentImage(entry) {
 function telAttachmentAction(id, action) {
   var entry = telAttachments.get(id);
   if (!entry || !telAttachmentActive(entry) || entry.mutating) return;
+  if (telMediaCovered(entry)) {
+    if (action === 'reveal') {
+      entry.revealed = true;
+      telPaintAttachment(entry);
+    }
+    return;
+  }
   if (action === 'quality') {
     telPhotoQualityMenu(id);
   } else if (action === 'cancel') {
@@ -5090,7 +5172,7 @@ function telTickHTML(m, readOutbox) {
 }
 
 function telNeedsAlbumMetadata(m) {
-  return m.albumId == null && !m.pending && !m.sent && !m.service &&
+  return (m.albumId == null || m.mediaSpoiler === null) && !m.pending && !m.sent && !m.service &&
     (/^(photo|video|gif|file|audio)$/.test(m.media) || (!m.text && !m.media));
 }
 
@@ -5471,11 +5553,11 @@ function telMsgMenu(id) {
     mediaKey = telAttachmentKey(attachmentMessage);
   }
   var attachment = telAttachments.get(mediaKey);
-  if (attachment && attachment.phase === 'ready' && !attachment.mutating &&
+  if (attachment && attachment.phase === 'ready' && !telMediaCovered(attachment) && !attachment.mutating &&
       telAttachmentMatches(attachment, peer, attachmentMessage) && telCanPickPhotoQuality(attachmentMessage)) {
     items += telSheetItem('download', telT('tel_photo_quality'), 'telPhotoQualityMenu(' + telAttachmentArg(mediaKey) + ')');
   }
-  if (attachment && attachment.phase === 'ready' && telAttachmentMatches(attachment, peer, attachmentMessage)) {
+  if (attachment && attachment.phase === 'ready' && !telMediaCovered(attachment) && telAttachmentMatches(attachment, peer, attachmentMessage)) {
     items += telSheetItem('share', telT('media_share'), "telCloseSheet();telAttachmentAction(" + telAttachmentArg(mediaKey) + ",'share')");
     items += telSheetItem('save', telT('media_save'), "telCloseSheet();telAttachmentAction(" + telAttachmentArg(mediaKey) + ",'save')");
   }

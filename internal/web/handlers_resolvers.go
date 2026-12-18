@@ -48,7 +48,12 @@ func (s *Server) handleRemoveResolver(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no active fetcher", 400)
 		return
 	}
-	fetcher.RemoveActiveResolver(req.Addr)
+	key := resolverKey(req.Addr)
+	for _, addr := range fetcher.Resolvers() {
+		if resolverKey(addr) == key {
+			fetcher.RemoveActiveResolver(addr)
+		}
+	}
 
 	// Persist the removal in the currently-selected named list. Without
 	// this, the resolver pops back on next start because applySelectedList
@@ -56,11 +61,12 @@ func (s *Server) handleRemoveResolver(w http.ResponseWriter, r *http.Request) {
 	// only the active list is touched — the bank and other named lists
 	// keep the resolver until the user removes it from the bank.
 	listChanged := false
+	s.profilesMu.Lock()
 	if pl, err := s.loadProfiles(); err == nil && pl != nil {
 		if list := findList(pl, pl.SelectedList); list != nil {
 			out := list.Resolvers[:0]
 			for _, r := range list.Resolvers {
-				if r == req.Addr {
+				if resolverKey(r) == key {
 					listChanged = true
 					continue
 				}
@@ -72,6 +78,7 @@ func (s *Server) handleRemoveResolver(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.profilesMu.Unlock()
 	if listChanged {
 		// Push tab counts to any open Resolver Bank modal — without
 		// this, the badge stays at the old count until the user
@@ -129,11 +136,7 @@ func (s *Server) handleResolverBank(w http.ResponseWriter, r *http.Request) {
 			liveStats = s.fetcher.ExportStats()
 			activeSet = make(map[string]bool)
 			for _, r := range s.fetcher.Resolvers() {
-				k := r
-				if !strings.Contains(k, ":") {
-					k += ":53"
-				}
-				activeSet[k] = true
+				activeSet[resolverKey(r)] = true
 			}
 		}
 		s.mu.RUnlock()
@@ -150,12 +153,10 @@ func (s *Server) handleResolverBank(w http.ResponseWriter, r *http.Request) {
 			Active  bool    `json:"active"`
 		}
 
+		canonicalizeResolverBank(pl)
 		var bank []bankResolver
 		for _, addr := range pl.ResolverBank {
 			key := addr
-			if !strings.Contains(key, ":") {
-				key += ":53"
-			}
 			br := bankResolver{Addr: addr, Active: activeSet[key]}
 			// Prefer live stats, fall back to saved scores.
 			if liveStats != nil {
@@ -200,23 +201,7 @@ func (s *Server) handleResolverBank(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid JSON", 400)
 			return
 		}
-		pl, _ := s.loadProfiles()
-		if pl == nil {
-			pl = &ProfileList{}
-		}
-		added := addToBank(pl, req.Resolvers)
-		if err := s.saveProfiles(pl); err != nil {
-			http.Error(w, "save failed", 500)
-			return
-		}
-		// Update the fetcher's resolver pool.
-		s.mu.RLock()
-		f := s.fetcher
-		s.mu.RUnlock()
-		if f != nil {
-			f.UpdateResolverPool(pl.ResolverBank)
-		}
-		writeJSON(w, map[string]any{"ok": true, "added": added, "total": len(pl.ResolverBank)})
+		s.importResolverBank(w, req.Resolvers)
 
 	case http.MethodDelete:
 		var req struct {
@@ -226,14 +211,17 @@ func (s *Server) handleResolverBank(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "addrs required", 400)
 			return
 		}
+		s.profilesMu.Lock()
 		pl, _ := s.loadProfiles()
 		if pl == nil {
+			s.profilesMu.Unlock()
 			writeJSON(w, map[string]any{"ok": true, "removed": 0, "remaining": 0})
 			return
 		}
+		canonicalizeResolverBank(pl)
 		removeSet := make(map[string]bool)
 		for _, a := range req.Addrs {
-			removeSet[a] = true
+			removeSet[resolverKey(a)] = true
 		}
 		filtered := make([]string, 0, len(pl.ResolverBank))
 		for _, r := range pl.ResolverBank {
@@ -243,14 +231,19 @@ func (s *Server) handleResolverBank(w http.ResponseWriter, r *http.Request) {
 		}
 		removed := len(pl.ResolverBank) - len(filtered)
 		pl.ResolverBank = filtered
-		for _, a := range req.Addrs {
-			delete(pl.ResolverScores, a)
+		for addr := range removeSet {
+			delete(pl.ResolverScores, addr)
 		}
 		// Strip these resolvers from every saved active list — keeping
 		// a list pointing at a resolver no longer in the bank would
 		// surface as a "ghost" resolver the fetcher would try to use.
 		listsTouched := pruneResolversFromLists(pl, removeSet)
-		_ = s.saveProfiles(pl)
+		err := s.saveProfiles(pl)
+		s.profilesMu.Unlock()
+		if err != nil {
+			http.Error(w, "save failed", 500)
+			return
+		}
 		s.mu.RLock()
 		f := s.fetcher
 		s.mu.RUnlock()
@@ -259,7 +252,8 @@ func (s *Server) handleResolverBank(w http.ResponseWriter, r *http.Request) {
 			// If the selected list lost members, reapply it so the
 			// fetcher's active set matches the trimmed list.
 			if listsTouched {
-				if list := findList(pl, pl.SelectedList); list != nil && len(list.Resolvers) > 0 {
+				if list := findList(pl, pl.SelectedList); list != nil {
+					f.UpdateResolverPool(list.Resolvers)
 					f.SetActiveResolvers(list.Resolvers)
 				}
 			}
@@ -291,12 +285,6 @@ func (s *Server) handleResolverBankCleanup(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	pl, _ := s.loadProfiles()
-	if pl == nil {
-		writeJSON(w, map[string]any{"ok": true, "removed": 0, "remaining": 0})
-		return
-	}
-
 	// Get live stats for score computation.
 	var liveStats map[string][3]int64
 	s.mu.RLock()
@@ -304,90 +292,106 @@ func (s *Server) handleResolverBankCleanup(w http.ResponseWriter, r *http.Reques
 		liveStats = s.fetcher.ExportStats()
 	}
 	s.mu.RUnlock()
+	s.profilesMu.Lock()
+	pl, _ := s.loadProfiles()
+	if pl == nil {
+		s.profilesMu.Unlock()
+		writeJSON(w, map[string]any{"ok": true, "removed": 0, "remaining": 0})
+		return
+	}
 
+	canonicalizeResolverBank(pl)
+	removedSet := make(map[string]bool)
 	var filtered []string
-	removed := 0
 	for _, addr := range pl.ResolverBank {
-		key := addr
-		if !strings.Contains(key, ":") {
-			key += ":53"
-		}
-		var score float64
-		if liveStats != nil {
-			if st, ok := liveStats[key]; ok {
-				score = computeResolverScore(st[0], st[1], st[2])
-			} else if ss, ok := pl.ResolverScores[addr]; ok {
-				score = computeResolverScore(ss.Success, ss.Failure, ss.TotalMs)
-			} else {
-				score = 0.2
-			}
-		} else if ss, ok := pl.ResolverScores[addr]; ok {
+		score := 0.2
+		if st, ok := liveStats[addr]; ok {
+			score = computeResolverScore(st[0], st[1], st[2])
+		} else if ss := pl.ResolverScores[addr]; ss != nil {
 			score = computeResolverScore(ss.Success, ss.Failure, ss.TotalMs)
-		} else {
-			score = 0.2
 		}
 		if score >= req.MinScore {
 			filtered = append(filtered, addr)
 		} else {
-			removed++
-		}
-	}
-
-	if req.DryRun {
-		writeJSON(w, map[string]any{"ok": true, "removed": removed, "remaining": len(filtered)})
-		return
-	}
-
-	// Apply the cleanup.
-	for _, addr := range pl.ResolverBank {
-		key := addr
-		if !strings.Contains(key, ":") {
-			key += ":53"
-		}
-		var score float64
-		if liveStats != nil {
-			if st, ok := liveStats[key]; ok {
-				score = computeResolverScore(st[0], st[1], st[2])
-			} else if ss, ok := pl.ResolverScores[addr]; ok {
-				score = computeResolverScore(ss.Success, ss.Failure, ss.TotalMs)
-			} else {
-				score = 0.2
-			}
-		} else if ss, ok := pl.ResolverScores[addr]; ok {
-			score = computeResolverScore(ss.Success, ss.Failure, ss.TotalMs)
-		} else {
-			score = 0.2
-		}
-		if score < req.MinScore {
-			delete(pl.ResolverScores, addr)
-		}
-	}
-	// Build the removed-set for list pruning (addresses that didn't
-	// make the score cut).
-	removedSet := make(map[string]bool)
-	keep := make(map[string]bool, len(filtered))
-	for _, k := range filtered {
-		keep[k] = true
-	}
-	for _, addr := range pl.ResolverBank {
-		if !keep[addr] {
 			removedSet[addr] = true
 		}
 	}
+	removed := len(removedSet)
+	if req.DryRun {
+		s.profilesMu.Unlock()
+		writeJSON(w, map[string]any{"ok": true, "removed": removed, "remaining": len(filtered)})
+		return
+	}
+	for addr := range removedSet {
+		delete(pl.ResolverScores, addr)
+	}
 	pl.ResolverBank = filtered
 	listsTouched := pruneResolversFromLists(pl, removedSet)
-	_ = s.saveProfiles(pl)
+	err := s.saveProfiles(pl)
+	s.profilesMu.Unlock()
+	if err != nil {
+		http.Error(w, "save failed", 500)
+		return
+	}
 	s.mu.RLock()
 	f := s.fetcher
 	s.mu.RUnlock()
 	if f != nil {
 		f.UpdateResolverPool(pl.ResolverBank)
 		if listsTouched {
-			if list := findList(pl, pl.SelectedList); list != nil && len(list.Resolvers) > 0 {
+			if list := findList(pl, pl.SelectedList); list != nil {
+				f.UpdateResolverPool(list.Resolvers)
 				f.SetActiveResolvers(list.Resolvers)
 			}
 		}
 	}
 	s.broadcast("event: update\ndata: \"resolver-lists\"\n\n")
 	writeJSON(w, map[string]any{"ok": true, "removed": removed, "remaining": len(filtered)})
+}
+
+func (s *Server) importResolverBank(w http.ResponseWriter, raw []string) {
+	resolvers, _ := mergeResolvers(nil, raw)
+	if len(resolvers) == 0 {
+		http.Error(w, "valid resolvers required", 400)
+		return
+	}
+	s.profilesMu.Lock()
+	pl, err := s.loadProfilesExisting()
+	if err != nil {
+		s.profilesMu.Unlock()
+		http.Error(w, "load failed", 500)
+		return
+	}
+	if pl == nil {
+		pl = &ProfileList{}
+	}
+	added := addToBank(pl, resolvers)
+	if err := s.saveProfiles(pl); err != nil {
+		s.profilesMu.Unlock()
+		http.Error(w, "save failed", 500)
+		return
+	}
+	s.profilesMu.Unlock()
+	s.broadcast("event: update\ndata: \"resolver-lists\"\n\n")
+	writeJSON(w, map[string]any{"ok": true, "added": added, "count": len(pl.ResolverBank), "total": len(pl.ResolverBank)})
+}
+
+func resolverKey(raw string) string {
+	if addr := resolverAddress(raw); addr != "" {
+		return addr
+	}
+	return strings.TrimSpace(raw)
+}
+
+func canonicalizeResolverBank(pl *ProfileList) {
+	pl.ResolverBank, _ = mergeResolvers(pl.ResolverBank, nil)
+	for raw, score := range pl.ResolverScores {
+		key := resolverKey(raw)
+		if key != raw {
+			if pl.ResolverScores[key] == nil {
+				pl.ResolverScores[key] = score
+			}
+			delete(pl.ResolverScores, raw)
+		}
+	}
 }

@@ -1,5 +1,7 @@
 // ===== RESOLVER BANK =====
 var currentResolverTab = 'active';
+// Refreshes from SSE, periodic checks and user actions can finish out of order.
+var resolverRequests = { active: 0, bank: 0, list: 0, sidebar: 0, badge: 0 };
 function updateResolversBadge(count, bankCount) {
   var total = bankCount !== undefined ? bankCount : count;
   // Bottom-nav Resolver tab badge: active / total bank resolvers.
@@ -19,10 +21,12 @@ function updateResolversBadge(count, bankCount) {
   }
 }
 async function refreshResolversBadge() {
+  var request = ++resolverRequests.badge;
   try {
     var r = await fetch('/api/resolvers/bank');
     if (!r.ok) return;
     var data = await r.json();
+    if (request !== resolverRequests.badge) return;
     var activeCount = 0;
     (data.bank || []).forEach(function (b) { if (b.active) activeCount++ });
     updateResolversBadge(activeCount, data.count || 0);
@@ -42,6 +46,8 @@ function _buildScoreboardTable(board, showRemove, removeFromBank, removeFnOverri
     var dot = (b.active !== undefined && b.active)
       ? ' <span style="color:var(--success);font-size:10px">' + icon('dotFilled') + '</span>' : '';
     h += '<div class="rb-row">';
+    if (removeFromBank) h += '<input type="checkbox" aria-label="' + escAttr(b.addr) + '" data-address="' + escAttr(b.addr) + '"' +
+      (bankSelection.has(b.addr) ? ' checked' : '') + ' onchange="toggleBankSelection(this)">';
     h += '<div class="rb-row-main">';
     h += '<div class="rb-row-addr">' + esc(b.addr) + dot + '</div>';
     h += '<div class="rb-row-stats">';
@@ -67,31 +73,27 @@ function _buildScoreboardTable(board, showRemove, removeFromBank, removeFnOverri
   return h;
 }
 async function _fetchActiveBoard() {
+  var request = ++resolverRequests.active;
   var el = document.getElementById('resolverPanelActive');
   try {
     var r = await fetch('/api/resolvers/active');
     if (!r.ok) throw new Error(await r.text());
     var data = await r.json();
+    if (request !== resolverRequests.active) return;
     var board = data.scoreboard || [];
+    el.resolvers = board.map(row => row.addr);
     el.innerHTML = _buildScoreboardTable(board, true, false);
-    // Sync the Bank tab badge so it stays current while the user
-    // sits on the Active view.
-    try {
-      var br = await fetch('/api/resolvers/bank');
-      if (br.ok) {
-        var bd = await br.json();
-        var bc = document.getElementById('resolverBankCount');
-        if (bc) bc.textContent = bd.count || 0;
-      }
-    } catch (e2) { }
+    refreshResolversBadge();
   } catch (e) { el.innerHTML = '<div style="color:var(--error)">' + esc(e.message) + '</div>' }
 }
 async function _fetchBankBoard() {
+  var request = ++resolverRequests.bank;
   var el = document.getElementById('resolverBankListEl');
   try {
     var r = await fetch('/api/resolvers/bank');
     if (!r.ok) throw new Error(await r.text());
     var data = await r.json();
+    if (request !== resolverRequests.bank) return;
     var bank = data.bank || [];
     var activeCount = 0;
     bank.forEach(function (b) { if (b.active) activeCount++ });
@@ -101,9 +103,15 @@ async function _fetchBankBoard() {
       countEl.textContent = activeCount + ' / ' + (data.count || 0);
       countEl.style.color = (data.count || 0) > 500 ? 'var(--error)' : '';
     }
+    ++resolverRequests.badge;
     updateResolversBadge(activeCount, data.count || 0);
-    el.innerHTML = _buildScoreboardTable(bank, true, true);
-    previewBankCleanup();
+    bankRows = bank.sort((a, b) => (b.score || 0) - (a.score || 0));
+    var current = new Set(bank.map(b => b.addr));
+    bankSelection.forEach(addr => { if (!current.has(addr)) bankSelection.delete(addr); });
+    var tools = document.getElementById('bankImport');
+    if (!tools.children.length) mountResolverImport(tools, null);
+    renderBankRows();
+    if (!document.getElementById('bankCleanup').hidden) previewBankCleanup();
   } catch (e) { el.innerHTML = '<div style="color:var(--error)">' + esc(e.message) + '</div>' }
 }
 function switchResolverTab(tab) {
@@ -188,7 +196,7 @@ async function resetScoreboard() {
   } catch (e) { }
 }
 function copyResolversList() {
-  var panelId = currentResolverTab === 'active' ? 'resolverPanelActive' : 'resolverBankListEl';
+  var panelId = resolverView === 'list' ? 'resolverPanelList' : currentResolverTab === 'active' ? 'resolverPanelActive' : 'resolverBankListEl';
   // New row layout uses .rb-row-addr divs in place of <td>.
   var addrs = document.querySelectorAll('#' + panelId + ' .rb-row-addr');
   var lines = [];
@@ -203,13 +211,19 @@ function copyResolversList() {
   if (!lines.length) { showToast(t('no_active_resolvers')); return }
   navigator.clipboard.writeText(lines.join('\n')).then(function () { showToast(t('copied')) });
 }
+var cleanupRequest = 0;
 async function previewBankCleanup() {
+  var serial = ++cleanupRequest;
+  var submit = document.querySelector('#bankCleanup .btn-danger');
+  submit.disabled = true;
   var val = parseFloat(document.getElementById('bankCleanupSlider').value) || 0.1;
   document.getElementById('bankCleanupValue').textContent = val.toFixed(2);
   try {
     var r = await fetch('/api/resolvers/bank/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ minScore: val, dryRun: true }) });
     if (!r.ok) return;
     var data = await r.json();
+    if (serial !== cleanupRequest) return;
+    submit.disabled = !data.removed;
     // dir="auto" picks RTL from the Persian text (the pane is otherwise forced
     // LTR, which pushed the leading count to the wrong side); <bdi> isolates the
     // LTR numbers so they sit at their logical place in the sentence.
@@ -224,26 +238,12 @@ async function doBankCleanup() {
     var r = await fetch('/api/resolvers/bank/cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ minScore: val }) });
     if (!r.ok) { showToast('Cleanup failed'); return }
     var data = await r.json();
+    document.getElementById('bankCleanup').hidden = true;
     showToast(t('removed') + ': ' + data.removed + ', ' + t('remaining') + ': ' + data.remaining);
     _fetchBankBoard();
     refreshResolversBadge();
   } catch (e) { showToast(e.message) }
 }
-async function addResolversToBank() {
-  var text = document.getElementById('bankAddResolvers').value.trim();
-  var resolvers = text.split(/[\n,;\s]+/).map(function (s) { return s.trim() }).filter(Boolean);
-  if (!resolvers.length) return;
-  try {
-    var r = await fetch('/api/resolvers/bank', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ resolvers: resolvers }) });
-    if (!r.ok) { showToast('Add failed'); return }
-    var data = await r.json();
-    showToast(t('added') + ': ' + data.added);
-    document.getElementById('bankAddResolvers').value = '';
-    _fetchBankBoard();
-    refreshResolversBadge();
-  } catch (e) { showToast(e.message) }
-}
-
 // ===== RESOLVER SECTION (Scanner + Bank merged into the unified shell) =====
 // Reparent pattern mirrors Mirror/Chat: the named lists / Bank / Scanner entry
 // and actions live in #resolverSidebar; the boards + scanner form live in
@@ -313,6 +313,12 @@ function resolverUpdateTitle() {
 // resolverShowView swaps the content pane between the boards (active/bank) and
 // the scanner. swapMobile=true also slides to the pane on mobile (a sidebar tap).
 function resolverShowView(view, swapMobile) {
+  if (view === 'list') {
+    if (resolverViewedList && (rlState.lists || []).some(li => li.name === resolverViewedList)) {
+      return resolverViewList(resolverViewedList, swapMobile);
+    }
+    view = 'active';
+  }
   resolverView = view;
   resolverViewedList = '';
   var pane = document.getElementById('resolverPane');
@@ -338,7 +344,7 @@ function resolverShowView(view, swapMobile) {
 
 // resolverViewList VIEWS a list's resolvers in the pane WITHOUT activating it —
 // view and activate are separate now. Activation is the "Activate" button.
-function resolverViewList(name) {
+function resolverViewList(name, swapMobile) {
   resolverView = 'list';
   resolverViewedList = name;
   var pane = document.getElementById('resolverPane');
@@ -358,16 +364,26 @@ function resolverViewList(name) {
   resolverRenderListBoard(name, pl);
   resolverUpdateTitle();
   renderResolverSidebar();
-  resolverEnterPane();
+  if (swapMobile !== false) resolverEnterPane();
 }
 
 async function resolverRenderListBoard(name, el) {
+  var request = ++resolverRequests.list;
   var bankMap = {};
   try { var r = await fetch('/api/resolvers/bank'); if (r.ok) { (await r.json()).bank.forEach(function (b) { bankMap[b.addr] = b; }); } } catch (e) { }
   var addrs = [];
   try { var lr = await fetch('/api/resolvers/lists?include=resolvers'); if (lr.ok) { var li = ((await lr.json()).lists || []).find(function (l) { return l.name === name; }); if (li) addrs = li.resolvers || []; } } catch (e) { }
   var board = addrs.map(function (a) { var b = bankMap[a] || {}; return { addr: a, score: (b.score != null ? b.score : 0), avgMs: (b.avgMs || 0), success: (b.success || 0), failure: (b.failure || 0), active: b.active }; });
   board.sort(function (a, b) { return b.score - a.score; });
+  if (request !== resolverRequests.list || resolverViewedList !== name || document.getElementById('resolverPanelList') !== el) return;
+  // Keep the text field (including focus, pending file and edits) across refreshes.
+  if (!el.querySelector('.list-import')) {
+    el.innerHTML = '<div class="list-import" hidden></div><div class="list-note"></div><div class="list-rows"></div>';
+    mountResolverImport(el.firstChild, name, addrs);
+  }
+  el.firstChild.resolvers = addrs;
+  el.querySelector('.list-note').innerHTML = resolverSizeWarning(addrs.length);
+  el = el.lastChild;
   if (!board.length) { el.innerHTML = '<div style="color:var(--text-dim);padding:8px">' + esc(t('no_active_resolvers') || 'No resolvers') + '</div>'; return; }
   // Show a remove (×) per resolver so the user can empty the list.
   el.innerHTML = _buildScoreboardTable(board, true, false, 'resolverRemoveFromList');
@@ -399,6 +415,7 @@ function resolverSelectList(name) {
 }
 
 async function renderResolverSidebar() {
+  var request = ++resolverRequests.sidebar;
   var sb = document.getElementById('resolverSidebar');
   if (!sb) return;
   // Reparent first (idempotent): removes the static modal #bankAutoScan so the
@@ -412,11 +429,12 @@ async function renderResolverSidebar() {
     if (r.ok) { var d = await r.json(); bankCount = d.count || 0; (d.bank || []).forEach(function (b) { bankMap[b.addr] = b; if (b.active) activeCount++; }); }
   } catch (e) { }
   // Each list's resolver addresses; scores/latency come from the bank map.
-  var listResolvers = {};
+  var listResolvers = Object.create(null);
   try {
     var lr = await fetch('/api/resolvers/lists?include=resolvers');
-    if (lr.ok) { var ld = await lr.json(); (ld.lists || []).forEach(function (l) { listResolvers[l.name] = l.resolvers || []; }); }
+    if (lr.ok) { var ld = await lr.json(); lists = ld.lists || []; lists.forEach(function (l) { listResolvers[l.name] = l.resolvers || []; }); }
   } catch (e) { }
+  if (request !== resolverRequests.sidebar) return;
   // Auto-scan state from the active profile (default on).
   var autoOn = true;
   try {
@@ -497,6 +515,7 @@ async function renderResolverSidebar() {
     h += '</div>';
     h += '<button class="rs-list-menu-btn" title="' + esc(t('manage_lists') || 'More') + '" aria-label="' + esc(t('manage_lists') || 'More') + '" onclick="event.stopPropagation();resolverToggleListMenu(\'' + nmJs + '\')">' + icon('more') + '</button>';
     h += '</div>';
+    h += resolverSizeWarning(li.count);
     if (resolverMenuOpen === li.name) {
       h += '<div class="rs-list-tools">'
         + '<button class="rs-tool" onclick="event.stopPropagation();resolverRenameList(\'' + nmJs + '\')">' + icon('edit') + ' ' + esc(t('rename') || 'Rename') + '</button>'
@@ -586,7 +605,12 @@ async function resolverRenameList(name) {
     });
     if (!r.ok) { showToast(await r.text() || t('rename_failed') || 'Rename failed'); return; }
     rlState = await r.json();
+    if (resolverViewedList === name) {
+      var renamed = (rlState.lists || []).find(l => l.name === newName);
+      resolverViewList(renamed ? renamed.name : name);
+    }
     renderResolverTabs();
+    resolverUpdateTitle();
   } catch (e) { showToast(e.message || 'rename failed'); }
 }
 
@@ -604,6 +628,8 @@ async function resolverDeleteList(name) {
     if (!r.ok) { showToast(await r.text() || t('delete_failed') || 'Delete failed'); return; }
     rlState = await r.json();
     renderResolverTabs();
+    if (resolverViewedList === name) resolverShowView('active', false);
+    resolverUpdateTitle();
     try { if (resolverView === 'active') _fetchActiveBoard(); } catch (e) { }
   } catch (e) { showToast(e.message || 'delete failed'); }
 }
@@ -748,3 +774,226 @@ window.closeScanner = function () {
   resolverShowView('active', false);
 };
 
+
+var bankRows = [];
+var bankSelection = new Set();
+
+function resolverSizeWarning(count) {
+  return count > 300 ? '<div class="resolver-warning">' + esc(t('resolver_large')) + '</div>' : '';
+}
+
+function toggleBankSearch() {
+  var box = document.getElementById('bankSearchBox');
+  var button = document.getElementById('bankSearchToggle');
+  var field = document.getElementById('bankSearch');
+  box.hidden = !box.hidden;
+  button.setAttribute('aria-expanded', String(!box.hidden));
+  button.innerHTML = icon(box.hidden ? 'magnifier' : 'close');
+  button.title = t(box.hidden ? 'search' : 'close');
+  if (box.hidden) {
+    field.value = '';
+    renderBankRows();
+    button.focus();
+  } else field.focus();
+}
+
+function matchingBankRows() {
+  var query = document.getElementById('bankSearch').value.trim().toLowerCase();
+  return bankRows.filter(row => row.addr.toLowerCase().includes(query));
+}
+
+function renderBankRows() {
+  var rows = matchingBankRows();
+  document.getElementById('resolverBankListEl').innerHTML = rows.length
+    ? _buildScoreboardTable(rows, true, true) : esc(t('resolver_empty'));
+  updateBankSelection(rows);
+}
+
+function updateBankSelection(rows) {
+  var all = document.getElementById('bankAll');
+  all.disabled = !rows.length;
+  all.checked = rows.length > 0 && rows.every(row => bankSelection.has(row.addr));
+  all.indeterminate = !all.checked && rows.some(row => bankSelection.has(row.addr));
+  document.getElementById('bankTransfer').disabled = !bankSelection.size;
+  document.getElementById('bankSelectedCount').textContent = bankSelection.size;
+}
+
+function toggleBankSelection(input) {
+  if (input.checked) bankSelection.add(input.dataset.address);
+  else bankSelection.delete(input.dataset.address);
+  updateBankSelection(matchingBankRows());
+}
+
+function selectBankMatches(checked) {
+  matchingBankRows().forEach(row => {
+    if (checked) bankSelection.add(row.addr);
+    else bankSelection.delete(row.addr);
+  });
+  renderBankRows();
+}
+
+async function chooseResolverDestination(includeBank) {
+  await loadResolverLists();
+  var items = (rlState.lists || []).map(list => ({ value: list.name, label: list.name, sub: t('add_to_list') }));
+  if (!includeBank && !items.length) { showToast(t('resolver_new_empty')); return null; }
+  if (includeBank) items.unshift({ value: '', label: t('resolver_tab_bank') });
+  return showChoiceDialog({ title: t('resolver_destination'), items: items });
+}
+
+async function transferBankSelection() {
+  var addresses = Array.from(bankSelection);
+  if (!addresses.length) return;
+  var name = await chooseResolverDestination(false);
+  if (name && await submitResolvers(name, addresses)) {
+    addresses.forEach(addr => bankSelection.delete(addr));
+    renderBankRows();
+  }
+}
+
+function parseResolverText(text) {
+  return Array.from(new Set(text.split(/[,;\s]+/).filter(Boolean)));
+}
+
+async function exportResolvers(addresses, source) {
+  if (!addresses.length) return showToast(t('resolver_empty'));
+  var blob = new Blob([addresses.join('\n') + '\n'], { type: 'text/plain' });
+  var now = new Date();
+  var pad = n => ('0' + n).slice(-2);
+  var date = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join('-');
+  var time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(pad).join('-');
+  var filename = 'resolvers-' + source + '_' + date + '_' + time + '_' + addresses.length + '.txt';
+  if (!await triggerDownload(blob, filename)) showToast(t('save_failed'));
+}
+
+function resolverEditor() {
+  return resolverView === 'list' ? document.querySelector('#resolverPanelList .list-import') :
+    document.getElementById('bankImport');
+}
+
+function exportResolverView() {
+  var rows;
+  if (resolverView === 'bank') {
+    // Selections survive search changes, including rows currently hidden.
+    var selected = bankSelection.size ? bankRows.filter(row => bankSelection.has(row.addr)) : matchingBankRows();
+    rows = selected.map(row => row.addr);
+  } else {
+    var el = resolverView === 'list' ? resolverEditor() : document.getElementById('resolverPanelActive');
+    rows = el && el.resolvers;
+  }
+  return exportResolvers(rows || [], resolverView);
+}
+
+async function resolverActions() {
+  var editor = resolverEditor();
+  if (!editor || !editor.children.length) return;
+  var items = [
+    {value: 'add', label: t('add_resolvers'), glyph: 'add'},
+    {value: 'file', label: t('resolver_import'), glyph: 'paperclip'},
+    {value: 'export', label: t('resolver_export'), glyph: 'download'}
+  ];
+  if (resolverView === 'bank') items.push({value: 'cleanup', label: t('cleanup_title'), glyph: 'delete'});
+  var action = await showChoiceDialog({title: resolverViewedList || t('resolver_tab_bank'), items: items});
+  if (!action || !editor.isConnected || editor !== resolverEditor()) return;
+  if (action === 'export') return exportResolverView();
+  var cleanup = document.getElementById('bankCleanup');
+  cleanup.hidden = action !== 'cleanup';
+  editor.hidden = !cleanup.hidden;
+  editor.parentNode.scrollTop = 0;
+  if (!cleanup.hidden) return previewBankCleanup();
+  if (action === 'file') editor.querySelector('input').click();
+  else editor.querySelector('textarea').focus();
+}
+
+// Scanner targets use DNS port 53. Keep literal IPv6 addresses intact.
+function scanFileTargets(text) {
+  var targets = new Set();
+  for (var raw of parseResolverText(text.replace(/#[^\n]*/g, ''))) {
+    var bracket = raw.match(/^\[([a-f0-9:.]+)\](?::53)?$/i);
+    var addr = bracket ? bracket[1] : raw;
+    if (addr.indexOf(':') !== addr.lastIndexOf(':')) {
+      if (!/^[a-f0-9:.]+$/i.test(addr)) return [];
+      try { new URL('http://[' + addr + ']/'); } catch (e) { return []; }
+    } else {
+      addr = addr.replace(/:53$/, '');
+      if (/^[\d./]+$/.test(addr)) {
+        if (!/^(?:\d{1,3}\.){3}\d{1,3}(?:\/(?:1[6-9]|2\d|3[0-2]))?$/.test(addr) ||
+            addr.split('/')[0].split('.').some(n => +n > 255 || String(+n) !== n)) return [];
+      } else if (addr.length > 253 || !addr.includes('.') ||
+          addr.split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return [];
+    }
+    targets.add(addr);
+  }
+  return Array.from(targets);
+}
+
+async function readResolverFile(file, field, scan) {
+  var selected = file.files[0];
+  file.value = '';
+  if (!selected) return;
+  try {
+    if (selected.size > 4 * 1024 * 1024) return showToast(t('resolver_file_large'));
+    var text = await new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reader.onabort = reject;
+      reader.readAsText(selected);
+    });
+    if (!field.isConnected) return;
+    if (scan) {
+      var targets = scanFileTargets(text);
+      if (!targets.length) return showToast(t('scan_file_invalid'));
+      field.value = Array.from(new Set(field.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean).concat(targets))).join('\n');
+      updateScanIpCount();
+    } else field.value = [field.value, text].filter(Boolean).join('\n');
+  } catch (e) { showToast(t('resolver_read_error')); }
+}
+
+function mountResolverImport(container, name, addresses) {
+  container.classList.add('resolver-editor');
+  container.innerHTML = '<textarea dir="ltr" rows="3" placeholder="192.0.2.1&#10;192.0.2.2:53"></textarea>' +
+    '<input type="file" hidden accept="text/plain"><div class="resolver-editor-actions">' +
+    '<button class="btn btn-flat btn-sm">' + icon('paperclip') + esc(t('resolver_import')) + '</button>' +
+    '<button class="btn btn-primary btn-sm">' + esc(t('add')) + '</button>' +
+    '<button class="btn btn-flat btn-sm">' + esc(t('cancel')) + '</button></div>';
+  var field = container.querySelector('textarea');
+  var file = container.querySelector('input');
+  var buttons = container.querySelectorAll('button');
+  buttons[0].onclick = () => file.click();
+  file.onchange = () => readResolverFile(file, field, false);
+  buttons[1].onclick = async function () {
+    var value = field.value;
+    buttons[1].disabled = true;
+    try {
+      if (await submitResolvers(name, parseResolverText(value)) && field.value === value) {
+        field.value = '';
+        container.hidden = true;
+      }
+    } finally { buttons[1].disabled = false; }
+  };
+  buttons[2].onclick = () => { container.hidden = true; };
+  container.resolvers = addresses;
+}
+
+async function submitResolvers(name, resolvers, scanProfile) {
+  if (!resolvers.length) return showToast(t('resolver_empty'));
+  var path = name ? '/api/resolvers/lists/add' : '/api/resolvers/bank';
+  var payload = name ? { name, resolvers } : { resolvers };
+  if (scanProfile !== undefined) {
+    path = '/api/scanner/apply';
+    payload = { resolvers, mode: 'append', profileId: scanProfile, destination: name ? 'list' : 'bank' };
+    if (name) payload.listName = name;
+  }
+  try {
+    var response = await fetch(path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    if (!response.ok) throw new Error(await response.text() || t('add_failed'));
+    var data = await response.json();
+    showToast(data.added == null ? t('scanner_applied') : t('added') + ': ' + data.added);
+    await loadResolverLists();
+    refreshResolversBadge();
+    if (resolverView === 'bank') _fetchBankBoard();
+    if (name && resolverViewedList === name) await resolverRenderListBoard(name, document.getElementById('resolverPanelList'));
+    return true;
+  } catch (e) { showToast(e.message); return false; }
+}

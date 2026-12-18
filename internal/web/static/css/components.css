@@ -822,7 +822,7 @@
       color: var(--text-dim)
     }
 
-    .form-group input,
+    .form-group input:not([type=checkbox]),
     .form-group textarea,
     .form-group select {
       width: 100%;
@@ -855,11 +855,6 @@
       display: flex;
       gap: 8px;
       align-items: center
-    }
-
-    .form-group .row input[type=checkbox] {
-      width: auto;
-      accent-color: var(--accent)
     }
 
     .form-group .row label {
@@ -1414,3 +1409,123 @@
       background: transparent;
       color: var(--accent)
     }
+.resolver-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.resolver-tools input[type=search] {
+  flex: 1 1 160px;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+}
+.resolver-warning { color: var(--error); font-size: 13px; margin-block: 8px }
+.resolver-dialog[open] {
+  display: grid;
+  place-items: center;
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 12px;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: none;
+  background: rgba(0,0,0,.45);
+  color: var(--text);
+}
+.resolver-dialog .choice-modal {
+  width: min(380px, 90vw);
+  max-height: 85vh;
+  max-height: 85dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  box-sizing: border-box;
+  background: var(--surface);
+}
+.resolver-dialog .choice-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain }
+.resolver-dialog .choice-row { flex-shrink: 0 }
+.resolver-dialog .choice-cancel { flex-shrink: 0; margin-top: 8px }
+#scanNewBtn[hidden] { display: none }
+
+/* Resolver actions share the pane header with copy. */
+#resolverPane:not([data-view="list"]):not([data-view="bank"]) #resolverMore,
+#resolverPane [hidden] { display: none !important }
+#resolverPane .tm-topbar { gap: 2px }
+#resolverPane .tm-refresh { padding: 8px; min-width: 40px; min-height: 42px }
+#resolverPane .tm-topbar-info { min-width: 0 }
+#resolverPane .resolver-tools, .resolver-editor, .scan-target-tools { direction: ltr }
+[dir="rtl"] #resolverPane .resolver-tools, [dir="rtl"] .resolver-editor, [dir="rtl"] .scan-target-tools { direction: rtl }
+.resolver-tools .rb-search {
+  display:flex; align-items:center; flex:1 1 190px; min-width:0;
+  background:var(--surface2); border-radius:20px; padding:0 12px; color:var(--text-dim);
+}
+.resolver-tools .rb-search input[type=search] { border:none; background:transparent; min-height:38px; color:var(--text); font-size:16px }
+.resolver-tools .rb-search:focus-within { box-shadow:inset 0 0 0 1px var(--accent) }
+.resolver-tools label { display:flex; align-items:center; gap:5px; font-size:13px; margin:0 }
+#bankTransfer { margin-inline-start:auto; border-radius:18px; min-height:34px }
+#bankTransfer:disabled { background:var(--surface2); color:var(--text-dim); border-color:transparent }
+.resolver-editor { padding:12px; margin-bottom:12px; background:var(--surface2); border-radius:var(--radius-md); flex-shrink:0 }
+.resolver-editor textarea { width:100%; box-sizing:border-box; font:16px/1.45 monospace; padding:10px; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:10px }
+.resolver-editor-actions,.scan-target-tools { display:flex; align-items:center; flex-wrap:wrap; gap:4px; margin:6px 0 }
+.resolver-editor-actions button:first-child { margin-inline-end:auto }
+.resolver-editor-actions button,.scan-target-tools button { display:inline-flex; gap:5px; align-items:center; min-height:38px; padding:5px 9px; font-size:13px }
+.scan-target-tools button { background:var(--surface2); color:var(--accent); border:0; border-radius:10px; cursor:pointer; font-family:inherit }
+.scan-target-tools button:last-child { margin-inline-start:auto; color:var(--text-dim) }
+.scan-target-tools button:hover { background:var(--border) }
+.scan-target-tools .icon svg, .resolver-editor .icon svg, .rb-search .icon svg { width:17px; height:17px }
+.resolver-action-icon { display:grid; place-items:center; background:var(--surface2); color:var(--accent); width:34px; height:34px; border-radius:10px; flex-shrink:0 }
+.resolver-action-icon svg { width:20px; height:20px }
+@media(max-width:600px) {
+  .resolver-tools .rb-search { flex-basis:calc(100% - 54px) }
+  .scan-target-tools button { padding:5px 7px; font-size:12px }
+}
+
+#resolverPane .rb-row { border:0; border-bottom:1px solid var(--border); border-radius:0; padding:10px 6px; background:transparent }
+#resolverPane .rb-rows { gap:0 }
+#resolverPane .rb-row:last-child { border-bottom:none }
+#resolverPane .rb-row-btn { border-color:transparent; border-radius:50%; width:34px; height:34px }
+#resolverPane .rb-row-btn:hover { background:var(--surface2) }
+#resolverPane .rb-row-addr { font-size:14px; direction:ltr }
+#resolverPane .rb-row-stats { font-size:12px; margin-top:5px }
+#resolverPane .rb-row-actions { gap:8px }
+#resolverPane .rb-row-del { color:var(--text-dim); font-size:20px }
+#resolverPane .rb-row-del:hover { color:var(--error) }
+#resolverPane .rb-row input[type=checkbox] { margin:0 6px 0 0 }
+#resolverPane .rb-row:has(input:checked) { background:var(--surface2); border-radius:10px; border-bottom-color:transparent }
+#resolverPane .rb-row:has(input:checked) { box-shadow:inset 0 -2px var(--bg) }
+
+#bankSearchToggle { color:var(--accent); border-radius:50%; background:var(--surface2) }
+/* Keep native checked, mixed and keyboard state. Let forced colors use the OS control. */
+body input[type=checkbox] {
+  -webkit-appearance:none; appearance:none; box-sizing:border-box;
+  width:21px; height:21px; flex:none; padding:0; cursor:pointer;
+  border:2px solid var(--text-dim); border-radius:6px; background:transparent;
+  position:relative; vertical-align:middle; margin:0;
+}
+body input[type=checkbox]:checked,
+body input[type=checkbox]:indeterminate { background:var(--accent); border-color:var(--accent) }
+body input[type=checkbox]::before { content:''; position:absolute; inset:-4px }
+body input[type=checkbox]:checked::after {
+  content:''; position:absolute; top:2px; left:5px; width:7px; height:11px;
+  border:solid white; border-width:0 2px 2px 0; transform:rotate(45deg); box-sizing:border-box;
+}
+body input[type=checkbox]:indeterminate::after {
+  content:''; position:absolute; top:7px; left:3px; width:11px; height:3px; border-radius:2px; background:white;
+}
+body input[type=checkbox]:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+body input[type=checkbox]:disabled { opacity:.45 }
+
+@media (forced-colors: active) {
+  body input[type=checkbox] { -webkit-appearance:checkbox; appearance:auto }
+  body input[type=checkbox]::before, body input[type=checkbox]::after { display:none }
+}

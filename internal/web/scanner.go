@@ -193,15 +193,28 @@ func (s *Server) handleScannerApply(w http.ResponseWriter, r *http.Request) {
 		Mode      string   `json:"mode"` // "append" or "overwrite"
 		ProfileID string   `json:"profileId"`
 		// ListName picks which named active-list receives these
-		// resolvers. Empty → currently-selected list, or "Default"
+		// resolvers. Legacy empty → currently-selected list, or "Default"
 		// for legacy installs that haven't been migrated yet.
-		ListName string `json:"listName,omitempty"`
+		Destination string `json:"destination"`
+		ListName    string `json:"listName,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", 400)
 		return
 	}
 
+	listName := sanitizeListName(req.ListName)
+	switch req.Destination {
+	case "list":
+		if listName == "" {
+			http.Error(w, "listName required", 400)
+			return
+		}
+	case "", "bank":
+	default:
+		http.Error(w, "invalid destination", 400)
+		return
+	}
 	// If no resolvers explicitly provided, pull them from scanner results.
 	resolvers := req.Resolvers
 	if len(resolvers) == 0 {
@@ -215,16 +228,21 @@ func (s *Server) handleScannerApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Make sure resolvers have :53 suffix.
-	for i, r := range resolvers {
-		if !strings.Contains(r, ":") {
-			resolvers[i] = r + ":53"
-		}
+	if req.Destination == "bank" {
+		s.importResolverBank(w, resolvers)
+		return
+	}
+	resolvers, _ = mergeResolvers(nil, resolvers)
+	if len(resolvers) == 0 {
+		http.Error(w, "valid resolvers required", 400)
+		return
 	}
 
 	// Determine which profile to apply to (for logging purposes / active check).
+	s.profilesMu.Lock()
 	pl, _ := s.loadProfiles()
 	if pl == nil {
+		s.profilesMu.Unlock()
 		http.Error(w, "no profiles configured", 400)
 		return
 	}
@@ -242,20 +260,13 @@ func (s *Server) handleScannerApply(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if targetIdx < 0 {
+		s.profilesMu.Unlock()
 		http.Error(w, "profile not found", 400)
 		return
 	}
 
-	// Update the shared resolver bank instead of per-profile resolvers.
-	if req.Mode == "overwrite" {
-		pl.ResolverBank = resolvers
-	} else {
-		// Append — deduplicate against existing bank.
-		addToBank(pl, resolvers)
-	}
-
 	// Save under the requested list (or current selection / Default).
-	listName := sanitizeListName(req.ListName)
+
 	if listName == "" {
 		listName = strings.TrimSpace(pl.SelectedList)
 	}
@@ -271,29 +282,25 @@ func (s *Server) handleScannerApply(w http.ResponseWriter, r *http.Request) {
 		target = &pl.ActiveLists[len(pl.ActiveLists)-1]
 	}
 	if req.Mode == "overwrite" {
-		target.Resolvers = append([]string(nil), resolvers...)
-	} else {
-		seen := map[string]bool{}
-		for _, r := range target.Resolvers {
-			seen[r] = true
-		}
-		for _, r := range resolvers {
-			if !seen[r] {
-				target.Resolvers = append(target.Resolvers, r)
-				seen[r] = true
-			}
-		}
+		target.Resolvers = nil
 	}
+	merged, added := mergeResolvers(target.Resolvers, resolvers)
+	target.Resolvers = merged
+	addToBank(pl, merged)
 	target.LastUsed = time.Now().Unix()
-	pl.SelectedList = target.Name
+	if req.Destination == "" {
+		pl.SelectedList = target.Name
+	}
 
 	if err := s.saveProfiles(pl); err != nil {
+		s.profilesMu.Unlock()
 		http.Error(w, fmt.Sprintf("save profiles: %v", err), 500)
 		return
 	}
+	s.profilesMu.Unlock()
 
 	// If this is the active profile, re-init the fetcher with the updated bank.
-	if targetProfileID == pl.Active {
+	if targetProfileID == pl.Active && findList(pl, pl.SelectedList) == target {
 		// Cancel any in-progress checker scan before re-initializing so the
 		// old goroutine exits quickly and doesn't race with the new fetcher.
 		s.mu.RLock()
@@ -327,7 +334,7 @@ func (s *Server) handleScannerApply(w http.ResponseWriter, r *http.Request) {
 			} else {
 				fetcher.SetActiveResolvers(resolvers)
 			}
-			s.saveLastScan(resolvers)
+			s.saveLastScan(target.Resolvers)
 		}
 		if checker != nil && ctx != nil {
 			checker.StartPeriodic(ctx)
@@ -337,5 +344,5 @@ func (s *Server) handleScannerApply(w http.ResponseWriter, r *http.Request) {
 
 	s.addLog(fmt.Sprintf("Scanner resolvers applied: %d resolvers (%s) to profile %s", len(resolvers), req.Mode, pl.Profiles[targetIdx].Nickname))
 	s.broadcast("event: update\ndata: \"resolver-lists\"\n\n")
-	writeJSON(w, map[string]any{"ok": true, "count": len(pl.ResolverBank)})
+	writeJSON(w, map[string]any{"ok": true, "added": added, "count": len(target.Resolvers)})
 }

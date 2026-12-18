@@ -71,53 +71,32 @@ type ResolverScanner struct {
 	state    ScannerState
 	ctx      context.Context    // main scan context
 	cancel   context.CancelFunc // cancels the main scan context
-	pauseCh  chan struct{}
 	resumeCh chan struct{}
+	logMu    sync.RWMutex
 	logFunc  LogFunc
-	onFound  func(ScannerResult) // called once per found resolver
+	// Tests supply an offline probe before Start.
+	probe func(context.Context, string) (time.Duration, bool)
 
 	// probeCtx is a child of ctx that is cancelled on pause/stop to abort
 	// in-flight DNS exchanges immediately. Recreated on resume.
 	probeCtx    context.Context
 	probeCancel context.CancelFunc
 
-	// Progress tracking (atomic for concurrent reads).
-	total   atomic.Int64
-	scanned atomic.Int64
-
-	// Results are protected by resultMu.
-	resultMu sync.Mutex
-	results  []ScannerResult
-
-	// Error from the scan.
-	scanErr atomic.Value // stores string
-
-	startedAt int64
-
-	debug bool // when true, log individual probe queries/responses
-
-	// expandedIPs tracks /24 subnets already expanded so we don't re-expand.
-	expandMu     sync.Mutex
-	expandedNets map[string]bool
-	expandQueue  chan string // IPs whose /24 needs scanning
+	// Published as one snapshot under mu, including the final result.
+	total, scanned int
+	results        []ScannerResult
+	startedAt      int64
+	debug          atomic.Bool
 }
 
-// SetDebug enables or disables verbose scanner logging.
-func (rs *ResolverScanner) SetDebug(v bool) {
-	rs.debug = v
-}
+func (rs *ResolverScanner) SetDebug(v bool) { rs.debug.Store(v) }
 
-// NewResolverScanner creates a new scanner instance.
-func NewResolverScanner() *ResolverScanner {
-	return &ResolverScanner{
-		state:        ScannerIdle,
-		expandedNets: make(map[string]bool),
-	}
-}
+func NewResolverScanner() *ResolverScanner { return &ResolverScanner{state: ScannerIdle} }
 
-// SetLogFunc sets the log callback.
 func (rs *ResolverScanner) SetLogFunc(fn LogFunc) {
+	rs.logMu.Lock()
 	rs.logFunc = fn
+	rs.logMu.Unlock()
 }
 
 // State returns the current scanner state.
@@ -130,58 +109,25 @@ func (rs *ResolverScanner) State() ScannerState {
 // Progress returns the current scan progress.
 func (rs *ResolverScanner) Progress() ScannerProgress {
 	rs.mu.Lock()
-	state := rs.state
-	rs.mu.Unlock()
-
-	rs.resultMu.Lock()
+	defer rs.mu.Unlock()
 	results := make([]ScannerResult, len(rs.results))
 	copy(results, rs.results)
-	rs.resultMu.Unlock()
-
-	total := int(rs.total.Load())
-	scanned := int(rs.scanned.Load())
-
-	// If all IPs have been scanned but goroutine hasn't exited yet, report done.
-	if state == ScannerRunning && total > 0 && scanned >= total {
-		state = ScannerDone
-	}
-
-	errVal := rs.scanErr.Load()
-	var errStr string
-	if errVal != nil {
-		errStr = errVal.(string)
-	}
-
-	return ScannerProgress{
-		State:     state,
-		Total:     total,
-		Scanned:   scanned,
-		Found:     len(results),
-		Results:   results,
-		Error:     errStr,
-		StartedAt: rs.startedAt,
-	}
+	return ScannerProgress{State: rs.state, Total: rs.total, Scanned: rs.scanned, Found: len(results), Results: results, StartedAt: rs.startedAt}
 }
 
-// Start begins scanning with the given config. Returns error if already running.
+// Start begins scanning with the given config.
 func (rs *ResolverScanner) Start(cfg ScannerConfig) error {
 	rs.mu.Lock()
 	if rs.state == ScannerRunning || rs.state == ScannerPaused {
-		// Allow restart if the scan is effectively complete (all IPs
-		// scanned) but the goroutine hasn't returned yet.
-		total := rs.total.Load()
-		scanned := rs.scanned.Load()
-		if total <= 0 || scanned < total {
-			rs.mu.Unlock()
-			return fmt.Errorf("scanner already running")
-		}
-		// Effectively done — cancel the lingering goroutine and proceed.
-		if rs.cancel != nil {
-			rs.cancel()
-		}
-		rs.state = ScannerIdle
+		rs.mu.Unlock()
+		return fmt.Errorf("scanner already running")
 	}
 
+	// Match the maximum concurrency offered by the scanner UI.
+	if cfg.RateLimit > 500 {
+		rs.mu.Unlock()
+		return fmt.Errorf("scanner concurrency exceeds 500")
+	}
 	// Derive keys.
 	qk, rk, err := protocol.DeriveKeys(cfg.Passphrase)
 	if err != nil {
@@ -230,32 +176,23 @@ func (rs *ResolverScanner) Start(cfg ScannerConfig) error {
 	rs.ctx = ctx
 	rs.cancel = cancel
 	rs.probeCtx, rs.probeCancel = context.WithCancel(ctx)
-	rs.pauseCh = make(chan struct{})
-	rs.resumeCh = make(chan struct{})
+	rs.resumeCh = nil
 	rs.state = ScannerRunning
-	rs.total.Store(int64(len(ips)))
-	rs.scanned.Store(0)
-	rs.resultMu.Lock()
+	rs.total, rs.scanned = len(ips), 0
 	rs.results = nil
-	rs.resultMu.Unlock()
-	rs.scanErr.Store("")
 	rs.startedAt = time.Now().Unix()
-	rs.expandMu.Lock()
-	rs.expandedNets = make(map[string]bool)
-	rs.expandMu.Unlock()
-
-	if cfg.ExpandSubnet {
-		rs.expandQueue = make(chan string, 1000)
-	} else {
-		rs.expandQueue = nil
+	probe := rs.probe
+	if probe == nil {
+		probe = func(ctx context.Context, ip string) (time.Duration, bool) {
+			return rs.probeResolver(ctx, ip, qk, rk, domain, queryMode, timeout)
+		}
 	}
-
 	rs.mu.Unlock()
 
 	rs.log("SCANNER_START %d", len(ips))
 	rs.log("Scanner started: probing %d IPs (concurrency=%d, timeout=%.0fs)", len(ips), rateLimit, timeout.Seconds())
 
-	go rs.runScan(ctx, ips, qk, rk, domain, queryMode, rateLimit, timeout, cfg.ExpandSubnet)
+	go rs.runScan(ctx, ips, rateLimit, cfg.ExpandSubnet, cfg.MaxIPs, probe)
 	return nil
 }
 
@@ -275,203 +212,152 @@ func (rs *ResolverScanner) Stop() {
 // Pause pauses the scanner.
 func (rs *ResolverScanner) Pause() {
 	rs.mu.Lock()
-	defer rs.mu.Unlock()
 	if rs.state == ScannerRunning {
 		rs.state = ScannerPaused
 		if rs.probeCancel != nil {
 			rs.probeCancel() // cancel in-flight probes immediately
 		}
-		rs.pauseCh = make(chan struct{})
-		close(rs.pauseCh) // signal pause
 		rs.resumeCh = make(chan struct{})
+		rs.mu.Unlock()
 		rs.log("Scanner paused")
+		return
 	}
+	rs.mu.Unlock()
 }
 
 // Resume resumes the scanner from pause.
 func (rs *ResolverScanner) Resume() {
 	rs.mu.Lock()
-	defer rs.mu.Unlock()
 	if rs.state == ScannerPaused {
 		rs.state = ScannerRunning
 		// Recreate probe context so new probes can proceed.
 		rs.probeCtx, rs.probeCancel = context.WithCancel(rs.ctx)
 		close(rs.resumeCh) // signal resume
+		rs.mu.Unlock()
 		rs.log("Scanner resumed")
+		return
 	}
+	rs.mu.Unlock()
 }
 
-func (rs *ResolverScanner) runScan(ctx context.Context, ips []string, qk, rk [protocol.KeySize]byte, domain string, queryMode protocol.QueryEncoding, rateLimit int, timeout time.Duration, expandSubnet bool) {
-	defer func() {
-		rs.mu.Lock()
-		if rs.state != ScannerDone {
-			rs.state = ScannerDone
-		}
-		rs.mu.Unlock()
-		total := int(rs.total.Load())
-		scanned := int(rs.scanned.Load())
-		rs.resultMu.Lock()
-		found := len(rs.results)
-		rs.resultMu.Unlock()
-		rs.log("SCANNER_DONE %d/%d found=%d", scanned, total, found)
-		rs.log("Scanner finished: %d/%d scanned, %d working resolvers found", scanned, total, found)
-	}()
-
-	// Feed IPs through a channel so dispatch can be paused.
-	ipCh := make(chan string, rateLimit)
-	var wg sync.WaitGroup
-
-	// Worker pool: rateLimit workers.
-	for w := 0; w < rateLimit; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ip := range ipCh {
-				if ctx.Err() != nil {
-					rs.scanned.Add(1)
-					continue
-				}
-
-				// Check for pause before probing.
-				rs.mu.Lock()
-				paused := rs.state == ScannerPaused
-				var resumeCh chan struct{}
-				if paused {
-					resumeCh = rs.resumeCh
-				}
-				rs.mu.Unlock()
-
-				if paused && resumeCh != nil {
-					select {
-					case <-resumeCh:
-					case <-ctx.Done():
-						rs.scanned.Add(1)
-						continue
-					}
-				}
-
-				// Get the current probe context (cancelled on pause/stop).
-				rs.mu.Lock()
-				pCtx := rs.probeCtx
-				rs.mu.Unlock()
-
-				latency, ok := rs.probeResolver(pCtx, ip, qk, rk, domain, queryMode, timeout)
-				rs.scanned.Add(1)
-
-				scanned := int(rs.scanned.Load())
-				total := int(rs.total.Load())
-				if scanned%100 == 0 || scanned == total {
-					rs.resultMu.Lock()
-					found := len(rs.results)
-					rs.resultMu.Unlock()
-					rs.log("SCANNER_PROGRESS %d/%d found=%d", scanned, total, found)
-				}
-
-				if ok {
-					result := ScannerResult{
-						IP:        ip,
-						LatencyMs: float64(latency.Milliseconds()),
-						FoundAt:   time.Now().Unix(),
-					}
-					rs.resultMu.Lock()
-					rs.results = append(rs.results, result)
-					rs.resultMu.Unlock()
-					rs.log("Scanner: resolver OK %s (%.0fms)", ip, result.LatencyMs)
-
-					if expandSubnet {
-						rs.expandMu.Lock()
-						eq := rs.expandQueue
-						if eq != nil {
-							select {
-							case eq <- ip:
-							default:
-							}
-						}
-						rs.expandMu.Unlock()
-					}
-				}
-			}
-		}()
-	}
-
-	// If expandSubnet is enabled, start the expand goroutine now so it
-	// processes found IPs concurrently with primary dispatch.
-	var expandDone chan struct{}
-	if expandSubnet && rs.expandQueue != nil {
-		expandDone = make(chan struct{})
-		go func() {
-			defer close(expandDone)
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case foundIP, ok := <-rs.expandQueue:
-					if !ok {
+// A batch is complete only after its workers have published all their
+// results. The dispatcher alone closes the input, including on cancellation.
+func (rs *ResolverScanner) runScan(ctx context.Context, ips []string, limit int, expand bool, maxIPs int, probe func(context.Context, string) (time.Duration, bool)) {
+	runBatch := func(dispatch func(chan<- string)) {
+		jobs := make(chan string, limit)
+		var workers sync.WaitGroup
+		for range limit {
+			workers.Go(func() {
+				for ip := range jobs {
+					if !rs.runOne(ctx, ip, probe) {
 						return
 					}
-					rs.expandSubnetOf(ctx, foundIP, ips, qk, rk, domain, queryMode, timeout, ipCh)
 				}
-			}
-		}()
-	}
-
-	// Dispatch IPs, respecting pause.
-	for _, ip := range ips {
-		if ctx.Err() != nil {
-			break
+			})
 		}
-		// Check for pause before dispatching.
-		for {
-			rs.mu.Lock()
-			paused := rs.state == ScannerPaused
-			var resumeCh chan struct{}
-			if paused {
-				resumeCh = rs.resumeCh
-			}
-			rs.mu.Unlock()
-			if !paused {
-				break
-			}
+		dispatch(jobs)
+		close(jobs)
+		workers.Wait()
+	}
+	runBatch(func(jobs chan<- string) {
+		for _, ip := range ips {
 			select {
-			case <-resumeCh:
+			case jobs <- ip:
 			case <-ctx.Done():
-				goto doneDispatch
+				return
 			}
 		}
-		select {
-		case ipCh <- ip:
-		case <-ctx.Done():
-			goto doneDispatch
-		}
-	}
-doneDispatch:
-
-	// Safely close expandQueue so no worker can send to a closed channel.
-	if expandSubnet {
-		rs.expandMu.Lock()
-		eq := rs.expandQueue
-		rs.expandQueue = nil
-		rs.expandMu.Unlock()
-		if eq != nil {
-			close(eq)
-		}
-		if expandDone != nil {
-			<-expandDone
-		}
-	}
-
-	close(ipCh)
-	wg.Wait()
-
-	// Sort results by latency.
-	rs.resultMu.Lock()
-	sort.Slice(rs.results, func(i, j int) bool {
-		return rs.results[i].LatencyMs < rs.results[j].LatencyMs
 	})
-	rs.resultMu.Unlock()
+	if expand && ctx.Err() == nil && (maxIPs <= 0 || len(ips) < maxIPs) {
+		if !rs.lockRunning(ctx) {
+			return
+		}
+		primary := rs.results // Only appended to until the second batch finishes.
+		rs.mu.Unlock()
+		if len(primary) > 0 {
+			known := make(map[string]bool, len(ips))
+			for _, ip := range ips {
+				known[ip] = true
+			}
+			expanded := make(map[string]bool)
+			runBatch(func(jobs chan<- string) {
+				for _, result := range primary {
+					if ctx.Err() != nil {
+						return
+					}
+					rs.expandSubnetOf(ctx, result.IP, known, expanded, maxIPs, jobs)
+				}
+			})
+		}
+	}
+	if !rs.lockRunning(ctx) {
+		return
+	}
+	sort.Slice(rs.results, func(i, j int) bool { return rs.results[i].LatencyMs < rs.results[j].LatencyMs })
+	total, scanned, found := rs.total, rs.scanned, len(rs.results)
+	rs.cancel()
+	rs.state = ScannerDone
+	rs.mu.Unlock()
+	rs.log("SCANNER_DONE %d/%d found=%d", scanned, total, found)
+	rs.log("Scanner finished: %d/%d scanned, %d working resolvers found", scanned, total, found)
 }
 
-func (rs *ResolverScanner) expandSubnetOf(ctx context.Context, foundIP string, alreadyScanned []string, qk, rk [protocol.KeySize]byte, domain string, queryMode protocol.QueryEncoding, timeout time.Duration, ipCh chan<- string) {
+// lockRunning returns with mu held on success. A pause can happen while
+// a reply is in flight, between batches, or immediately before completion.
+func (rs *ResolverScanner) lockRunning(ctx context.Context) bool {
+	for {
+		rs.mu.Lock()
+		if ctx.Err() != nil || rs.ctx != ctx {
+			rs.mu.Unlock()
+			return false
+		}
+		if rs.state == ScannerRunning {
+			return true
+		}
+		resume := rs.resumeCh
+		rs.mu.Unlock()
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// Retrying a paused probe must not count it twice. A stopped run may
+// finish an exchange after a restart, but cannot publish into the new run.
+func (rs *ResolverScanner) runOne(ctx context.Context, ip string, probe func(context.Context, string) (time.Duration, bool)) bool {
+	for {
+		if !rs.lockRunning(ctx) {
+			return false
+		}
+		pCtx := rs.probeCtx
+		rs.mu.Unlock()
+		latency, ok := probe(pCtx, ip)
+		if !rs.lockRunning(ctx) {
+			return false
+		}
+		if !ok && pCtx.Err() != nil {
+			rs.mu.Unlock()
+			continue
+		}
+		rs.scanned++
+		if ok {
+			rs.results = append(rs.results, ScannerResult{IP: ip, LatencyMs: float64(latency.Milliseconds()), FoundAt: time.Now().Unix()})
+		}
+		scanned, total, found := rs.scanned, rs.total, len(rs.results)
+		rs.mu.Unlock()
+		if scanned%100 == 0 || scanned == total {
+			rs.log("SCANNER_PROGRESS %d/%d found=%d", scanned, total, found)
+		}
+		if ok {
+			rs.log("Scanner: resolver OK %s (%.0fms)", ip, float64(latency.Milliseconds()))
+		}
+		return true
+	}
+}
+
+func (rs *ResolverScanner) expandSubnetOf(ctx context.Context, foundIP string, known, expanded map[string]bool, maxIPs int, ipCh chan<- string) {
 	ip := net.ParseIP(foundIP)
 	if ip == nil {
 		return
@@ -484,24 +370,10 @@ func (rs *ResolverScanner) expandSubnetOf(ctx context.Context, foundIP string, a
 	// Get the /24 prefix.
 	prefix := fmt.Sprintf("%d.%d.%d", ip[0], ip[1], ip[2])
 
-	rs.expandMu.Lock()
-	if rs.expandedNets[prefix] {
-		rs.expandMu.Unlock()
+	if expanded[prefix] {
 		return
 	}
-	rs.expandedNets[prefix] = true
-	rs.expandMu.Unlock()
-
-	// Build a set of already-known IPs for quick lookup.
-	known := make(map[string]bool, len(alreadyScanned))
-	for _, s := range alreadyScanned {
-		known[s] = true
-	}
-	rs.resultMu.Lock()
-	for _, r := range rs.results {
-		known[r.IP] = true
-	}
-	rs.resultMu.Unlock()
+	expanded[prefix] = true
 
 	// Generate all /24 IPs that aren't in the known set.
 	var newIPs []string
@@ -517,8 +389,18 @@ func (rs *ResolverScanner) expandSubnetOf(ctx context.Context, foundIP string, a
 		return
 	}
 
+	if !rs.lockRunning(ctx) {
+		return
+	}
+	if maxIPs > 0 && len(newIPs) > maxIPs-rs.total {
+		newIPs = newIPs[:maxIPs-rs.total]
+	}
+	rs.total += len(newIPs)
+	rs.mu.Unlock()
+	if len(newIPs) == 0 {
+		return
+	}
 	rs.log("Scanner: expanding /24 of %s — scanning %d additional IPs", foundIP, len(newIPs))
-	rs.total.Add(int64(len(newIPs)))
 
 	for _, newIP := range newIPs {
 		if ctx.Err() != nil {
@@ -540,7 +422,7 @@ func (rs *ResolverScanner) probeResolver(ctx context.Context, ip string, qk, rk 
 
 	qname, err := protocol.EncodeQuery(qk, protocol.MetadataChannel, 0, domain, queryMode)
 	if err != nil {
-		if rs.debug {
+		if rs.debug.Load() {
 			rs.log("[debug] scanner probe %s: encode error: %v", ip, err)
 		}
 		return 0, false
@@ -555,16 +437,25 @@ func (rs *ResolverScanner) probeResolver(ctx context.Context, ip string, qk, rk 
 	m.RecursionDesired = true
 	m.SetEdns0(4096, false)
 
-	if rs.debug {
+	if rs.debug.Load() {
 		rs.log("[debug] scanner query %s qname=%s", ip, qname)
 	}
 
 	start := time.Now()
-	resp, _, err := c.ExchangeContext(probeCtx, m, resolver)
+	// ExchangeContext alone only sets a deadline on an established
+	// socket. Interrupt a blocked read immediately on pause or stop.
+	conn, err := c.DialContext(probeCtx, resolver)
+	if err != nil {
+		return 0, false
+	}
+	defer conn.Close()
+	interrupt := context.AfterFunc(probeCtx, func() { _ = conn.Close() })
+	defer interrupt()
+	resp, _, err := c.ExchangeWithConnContext(probeCtx, m, conn)
 	latency := time.Since(start)
 
 	if err != nil || resp == nil {
-		if rs.debug {
+		if rs.debug.Load() {
 			rs.log("[debug] scanner probe %s: err=%v latency=%s", ip, err, latency)
 		}
 		return 0, false
@@ -575,25 +466,28 @@ func (rs *ResolverScanner) probeResolver(ctx context.Context, ip string, qk, rk 
 			encoded := strings.Join(txt.Txt, "")
 			_, decErr := protocol.DecodeResponse(rk, encoded)
 			if decErr == nil {
-				if rs.debug {
+				if rs.debug.Load() {
 					rs.log("[debug] scanner probe %s: OK latency=%s", ip, latency)
 				}
 				return latency, true
 			}
-			if rs.debug {
+			if rs.debug.Load() {
 				rs.log("[debug] scanner probe %s: decode failed: %v", ip, decErr)
 			}
 		}
 	}
-	if rs.debug {
+	if rs.debug.Load() {
 		rs.log("[debug] scanner probe %s: no valid TXT record (answers=%d)", ip, len(resp.Answer))
 	}
 	return 0, false
 }
 
 func (rs *ResolverScanner) log(format string, args ...any) {
-	if rs.logFunc != nil {
-		rs.logFunc(fmt.Sprintf(format, args...))
+	rs.logMu.RLock()
+	fn := rs.logFunc
+	rs.logMu.RUnlock()
+	if fn != nil {
+		fn(fmt.Sprintf(format, args...))
 	}
 }
 
@@ -672,7 +566,10 @@ func expandCIDR(cidr string) ([]string, error) {
 	mask := network.Mask
 	ones, bits := mask.Size()
 
-	// For IPv4, limit to /16 to avoid memory issues.
+	// Bound each range to 65536 addresses before materializing it.
+	if bits == 128 && ones < 112 {
+		return nil, fmt.Errorf("CIDR %s is too large (minimum /112)", cidr)
+	}
 	if bits == 32 && ones < 16 {
 		return nil, fmt.Errorf("CIDR %s is too large (minimum /16)", cidr)
 	}

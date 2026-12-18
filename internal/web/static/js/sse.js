@@ -51,7 +51,8 @@ function connectSSE() {
         try { loadResolverLists(); } catch (e2) { } // → renderResolverTabs → renderResolverSidebar
         try {
           if (typeof resolverView !== 'undefined' && resolverView === 'bank') { if (typeof _fetchBankBoard === 'function') _fetchBankBoard(); }
-          else if (typeof _fetchActiveBoard === 'function') _fetchActiveBoard();
+          else if (resolverView === 'list') resolverRenderListBoard(resolverViewedList, document.getElementById('resolverPanelList'));
+          else if (resolverView === 'active') _fetchActiveBoard();
         } catch (e2) { }
       }
       return;

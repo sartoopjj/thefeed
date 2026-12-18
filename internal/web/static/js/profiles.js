@@ -193,7 +193,7 @@ async function reloadShareModalResolvers() {
   var h = '';
   addrs.forEach(function (addr) {
     h += '<label style="display:block;cursor:pointer;padding:2px 0">'
-      + '<input type="checkbox" class="share-modal-cb" value="' + escAttr(addr) + '" checked onchange="updateShareModalUri()" style="width:auto;margin-inline-end:6px;vertical-align:middle">'
+      + '<input type="checkbox" class="share-modal-cb" value="' + escAttr(addr) + '" checked onchange="updateShareModalUri()" style="margin-inline-end:6px">'
       + esc(addr) + '</label>';
   });
   el.innerHTML = h;

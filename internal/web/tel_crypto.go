@@ -43,6 +43,17 @@ func (tc *telCrypto) deviceKeyPath() string { return filepath.Join(tc.dir, "devi
 // user holds the means to unlock.
 var errTelLocked = errors.New("tel: store is locked")
 
+// Keep keyring, device key and remembered DEK consistent across concurrent
+// opens and passcode changes. A slow KDF must not block unrelated accounts.
+var telKeyLocks sync.Map // cleaned keys directory -> *sync.Mutex
+
+func lockTelKeys(keysDir string) func() {
+	v, _ := telKeyLocks.LoadOrStore(filepath.Clean(keysDir), new(sync.Mutex))
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // telUnlocked remembers the data key of a passphrase-mode store that has been
 // opened this run, keyed by its keys directory.
 //
@@ -86,6 +97,7 @@ func resetSealed(dir string) {
 // DEK and device key; a passing read error locks, a keyring that is gone or
 // cut short starts fresh.
 func loadTelCrypto(dir string) (*telCrypto, error) {
+	defer lockTelKeys(telCryptoDir(dir))()
 	tc := &telCrypto{dir: telCryptoDir(dir), mode: "device"}
 	if err := os.MkdirAll(tc.dir, 0o700); err != nil {
 		return nil, err
@@ -128,6 +140,11 @@ func loadTelCrypto(dir string) (*telCrypto, error) {
 		return tc, nil
 	}
 	dk, err := os.ReadFile(tc.deviceKeyPath())
+	if err != nil && !os.IsNotExist(err) {
+		// A transient read failure must not discard a recoverable session.
+		tc.locked = true
+		return tc, nil
+	}
 	if err != nil || len(dk) != 32 {
 		// Device mode with no device key. Unrecoverable: start over rather
 		// than leave the user with a section that can never open again.
@@ -174,6 +191,7 @@ func (tc *telCrypto) writeKeyring(kr savedKeyring) error {
 // setPassphrase rewraps the SAME DEK under a passcode-derived key and removes
 // the device key. The DEK is never regenerated, so the sealed session survives.
 func (tc *telCrypto) setPassphrase(passphrase string) error {
+	defer lockTelKeys(tc.dir)()
 	if tc.locked {
 		return errTelLocked
 	}
@@ -199,6 +217,7 @@ func (tc *telCrypto) setPassphrase(passphrase string) error {
 
 // unlockTelCrypto opens a passphrase-mode keyring for this run.
 func unlockTelCrypto(dir, passphrase string) (*telCrypto, error) {
+	defer lockTelKeys(telCryptoDir(dir))()
 	tc := &telCrypto{dir: telCryptoDir(dir), mode: "passphrase", locked: true}
 	raw, err := os.ReadFile(tc.keyringPath())
 	if err != nil {
@@ -223,8 +242,23 @@ func unlockTelCrypto(dir, passphrase string) (*telCrypto, error) {
 
 // removePassphrase goes back to device mode, keeping the same DEK.
 func (tc *telCrypto) removePassphrase() error {
+	defer lockTelKeys(tc.dir)()
 	if tc.locked {
 		return errTelLocked
+	}
+	// Another handle may already have removed the passcode. Replacing a
+	// live device key before writing its keyring would risk losing the session.
+	raw, err := os.ReadFile(tc.keyringPath())
+	if err != nil {
+		return err
+	}
+	var kr savedKeyring
+	if err := json.Unmarshal(raw, &kr); err != nil {
+		return err
+	}
+	if kr.Mode == "device" {
+		tc.mode = "device"
+		return nil
 	}
 	var kek [32]byte
 	if _, err := rand.Read(kek[:]); err != nil {

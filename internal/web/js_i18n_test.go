@@ -501,3 +501,17 @@ func TestJSTelegramDialogListKeepsRows(t *testing.T) {
 		t.Logf("%s: %s", f, out)
 	}
 }
+
+func TestJSResolverAndMediaControls(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	for _, file := range []string{"jstest/resolver_management.test.mjs", "browsertest/tel_media_spoiler_test.cjs"} {
+		t.Run(file, func(t *testing.T) {
+			if out, err := exec.Command(node, file).CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+		})
+	}
+}

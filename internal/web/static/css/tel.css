@@ -1875,12 +1875,6 @@ a.tel-kbd-url:hover {
   cursor: pointer;
 }
 
-.tel-fwd-opt input {
-  width: 18px;
-  height: 18px;
-  margin: 0;
-  accent-color: var(--accent);
-}
 
 input.tel-fwd-search {
   margin: 6px 6px 4px;
@@ -2697,3 +2691,26 @@ tel-sticker {
   direction: ltr;
   font-variant-numeric: tabular-nums;
 }
+
+.tel-attachment > .tel-media-spoiler {
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  color: white;
+  border: 0;
+  background:
+    radial-gradient(#fff4 .7px, transparent 1px) 0 0 / 7px 9px,
+    radial-gradient(#fff3 .6px, transparent 1px) 3px 4px / 11px 8px,
+    radial-gradient(ellipse at top left, var(--veil0, #63738a), transparent 76%),
+    radial-gradient(ellipse at bottom right, var(--veil3, #384460), transparent 76%),
+    linear-gradient(135deg, var(--veil2, #46576c), var(--veil1, #242937));
+  font: inherit;
+  font-weight: 600;
+  outline-offset: -4px;
+}
+
+.tel-veil-label {
+  display:inline-flex; align-items:center; gap:6px; padding:7px 12px;
+  border-radius:24px; background:rgba(0,0,0,.58); font-size:12px;
+}
+.tel-veil-label svg { width:16px; height:16px }
