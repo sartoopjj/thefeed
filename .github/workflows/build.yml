@@ -365,6 +365,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          # CFBundleVersion is the commit count, which needs the full history.
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
