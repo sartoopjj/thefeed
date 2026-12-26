@@ -333,7 +333,7 @@ android-apk: android-bind
 	export ANDROID_SDK_ROOT="$$ANDROID_HOME"; \
 	echo "Android build using JAVA_HOME=$$JAVA_HOME ANDROID_HOME=$$ANDROID_HOME"; \
 	cd android; \
-	if [ ! -x ./gradlew ]; then gradle wrapper --gradle-version 8.10.2; fi; \
+	if [ ! -x ./gradlew ]; then gradle wrapper --gradle-version 8.11.1; fi; \
 	./gradlew --no-daemon assembleRelease; \
 	./gradlew --no-daemon -PuniversalBuild=true assembleRelease
 

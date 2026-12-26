@@ -272,7 +272,7 @@ android-apk:
     # Bump these when the project's compileSdk / build-tools change — the
     # cache key below is derived from them so any bump invalidates the
     # cached SDK and a fresh one is installed.
-    ANDROID_PLATFORM: "35"
+    ANDROID_PLATFORM: "36"
     ANDROID_BUILD_TOOLS: "35.0.0"
     ANDROID_SDK_ROOT: "$CI_PROJECT_DIR/.android-sdk"
     ANDROID_HOME: "$CI_PROJECT_DIR/.android-sdk"
@@ -399,9 +399,9 @@ android-apk:
     - VERSION="${CI_COMMIT_TAG:-dev}"
     - |
       if [ ! -x ./gradlew ]; then
-        curl -sSL -o /tmp/g.zip https://services.gradle.org/distributions/gradle-8.10.2-bin.zip
+        curl -sSL -o /tmp/g.zip https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
         unzip -q /tmp/g.zip -d /opt
-        export PATH="/opt/gradle-8.10.2/bin:$PATH"
+        export PATH="/opt/gradle-8.11.1/bin:$PATH"
         gradle wrapper --gradle-version 8.11.1
       fi
     # We only reach this point with app/keystore.jks present — the
@@ -409,17 +409,19 @@ android-apk:
     # release build with the real signing key.
     - BT=release
     - TASK=assembleRelease
+    - VERSION_CODE=$(sh version-code.sh)
     # Pass 1 — per-ABI split APKs (arm, arm64, x86, x86_64).
-    - ./gradlew --no-daemon --build-cache $TASK
+    - ./gradlew --no-daemon --build-cache -PversionCode="$VERSION_CODE" $TASK
     - APK_DIR=app/build/outputs/apk/$BT
     - mkdir -p ../artifacts
     - cp "$APK_DIR"/app-arm64-v8a-${BT}.apk   "../artifacts/thefeed-android-${VERSION}-arm64-v8a.apk"
     - cp "$APK_DIR"/app-armeabi-v7a-${BT}.apk "../artifacts/thefeed-android-${VERSION}-armeabi-v7a.apk"
     - cp "$APK_DIR"/app-x86-${BT}.apk         "../artifacts/thefeed-android-${VERSION}-x86.apk"
     - cp "$APK_DIR"/app-x86_64-${BT}.apk      "../artifacts/thefeed-android-${VERSION}-x86_64.apk"
-    # Pass 2 — universal APK (arm + arm64 + x86_64, x86 stripped).
-    - ./gradlew --no-daemon --build-cache -PuniversalBuild=true $TASK
+    # Pass 2 — universal APK with all four ABIs.
+    - ./gradlew --no-daemon --build-cache -PversionCode="$VERSION_CODE" -PuniversalBuild=true $TASK
     - cp "$APK_DIR"/app-${BT}.apk             "../artifacts/thefeed-android-${VERSION}-universal.apk"
+    - sh check-apks.sh "$VERSION_CODE" "../artifacts/thefeed-android-$VERSION"
   artifacts:
     name: "thefeed-android-apk"
     paths:

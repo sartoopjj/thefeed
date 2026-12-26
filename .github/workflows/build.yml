@@ -31,6 +31,8 @@ jobs:
           path: ~/.cache/go-build
           key: gobuild-test-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
           restore-keys: gobuild-test-${{ runner.os }}-
+      - name: Test Android version codes
+        run: sh android/version-code-test.sh
       - name: Test + vet
         run: |
           go vet ./... &
@@ -244,6 +246,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Match the local Gradle versionCode across all APK variants.
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
@@ -290,6 +295,9 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > android/app/keystore.jks
             echo "Keystore decoded successfully"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "::error::Release tags require a signing keystore"
+            exit 1
           else
             echo "No KEYSTORE_BASE64 secret set — will use debug signing"
           fi
@@ -317,10 +325,14 @@ jobs:
           if [ ! -x ./gradlew ]; then gradle wrapper --gradle-version 8.11.1; fi
           if [ -f app/keystore.jks ]; then BT=release; TASK=assembleRelease; else BT=debug; TASK=assembleDebug; fi
 
+          # A depth-one checkout used to give every release versionCode 1.
+          VERSION_CODE=$(sh version-code.sh)
+          echo "Android versionCode=$VERSION_CODE"
+
           # Pass 1 — per-ABI split APKs (arm, arm64, x86, x86_64).
           # No `clean` so the Gradle build cache can reuse work
           # between runs.
-          ./gradlew --no-daemon --build-cache $TASK
+          ./gradlew --no-daemon --build-cache -PversionCode="$VERSION_CODE" $TASK
 
           APK_DIR=app/build/outputs/apk/$BT
           cp "$APK_DIR"/app-arm64-v8a-${BT}.apk    ../artifacts/thefeed-android-${VERSION}-arm64-v8a.apk
@@ -328,11 +340,13 @@ jobs:
           cp "$APK_DIR"/app-x86-${BT}.apk          ../artifacts/thefeed-android-${VERSION}-x86.apk
           cp "$APK_DIR"/app-x86_64-${BT}.apk       ../artifacts/thefeed-android-${VERSION}-x86_64.apk
 
-          # Pass 2 — universal APK (arm + arm64 + x86_64, x86 stripped).
+          # Pass 2 — universal APK with all four ABIs.
           # Different gradle property → different output layout, so the
           # pass-1 split APKs above are safe.
-          ./gradlew --no-daemon --build-cache -PuniversalBuild=true $TASK
+          ./gradlew --no-daemon --build-cache -PversionCode="$VERSION_CODE" -PuniversalBuild=true $TASK
           cp "$APK_DIR"/app-${BT}.apk              ../artifacts/thefeed-android-${VERSION}-universal.apk
+
+          sh check-apks.sh "$VERSION_CODE" "../artifacts/thefeed-android-$VERSION"
 
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4

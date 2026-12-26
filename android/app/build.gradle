@@ -14,16 +14,14 @@ android {
         // installing on Android 7 and up -- store build and GitHub build alike.
         minSdk 24
         targetSdk 36
-        // versionCode auto-increments from git commit count so each build can be installed over the previous one.
-        // CI can override it with -PversionCode=<n> so the uploaded code strictly
-        // increases even on a shallow clone where the commit count would be wrong.
-        // Local/GitHub builds keep the git fallback.
+        // CI supplies a verified value. Local full clones use the same commit
+        // count as version-code.sh. Preserve the source archive fallback.
         versionCode = { ->
             def override = project.findProperty('versionCode')
-            if (override) return override.toString().toInteger()
+            if (override != null) return override.toString().toInteger()
             try {
                 return "git rev-list --count HEAD".execute([], rootDir).text.trim().toInteger()
-            } catch (ignored) {
+            } catch (IOException | NumberFormatException ignored) {
                 return 1
             }
         }()
@@ -84,6 +82,11 @@ android {
                 keyAlias alias
                 keyPassword keyPw
             } else {
+                if (project.findProperty('versionCode') != null && gradle.startParameter.taskNames.any {
+                    it.toLowerCase().endsWith('release')
+                }) {
+                    throw new GradleException("Missing release signing credentials")
+                }
                 def debugKs = new File(System.getProperty("user.home"), ".android/debug.keystore")
                 storeFile debugKs
                 storePassword "android"

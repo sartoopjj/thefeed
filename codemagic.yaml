@@ -254,11 +254,12 @@ workflows:
           set -e
           : "${ANDROID_SDK_ROOT:=/usr/local/share/android-sdk}"
           echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
-          # Play requires a strictly increasing versionCode. Read the latest
-          # one already on Play and add 1; on the very first upload (nothing on
-          # Play yet) fall back to Codemagic's BUILD_NUMBER.
-          LATEST=$(google-play get-latest-build-number --package-name "$PACKAGE_NAME" 2>/dev/null || true)
-          if [ -z "$LATEST" ]; then VC=$BUILD_NUMBER; else VC=$(($LATEST + 1)); fi
+          # A failed Play lookup must not silently issue a lower versionCode.
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --unshallow origin
+          fi
+          LATEST=$(google-play get-latest-build-number --package-name "$PACKAGE_NAME")
+          VC=$(sh android/version-code.sh "$LATEST")
           echo "versionCode = $VC"
           cd android
           [ -x ./gradlew ] || gradle wrapper --gradle-version 8.11.1
