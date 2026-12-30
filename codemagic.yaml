@@ -1,11 +1,13 @@
 # Codemagic CI/CD for thefeed.
 #
-# Three workflows, all manual (pick the tag in the Codemagic UI):
+# Manual workflows (select a release tag for store builds):
 #   ios-testflight     → SIGNED .ipa to TestFlight only. Any tag, -rc included.
 #   ios-appstore       → same build to TestFlight AND submitted for App Store
 #                        review (released by hand after approval). Final
 #                        vX.Y.Z tags only; an -rc tag is refused.
 #   android-googleplay → SIGNED .aab to Google Play (internal track)
+#   ios-simulator      → three simulator ZIPs from the revision under test and two tags
+#   ios-simulator-26   → v0.45.0 simulator baseline on Xcode 26.6
 #
 # This is NOT a plain iOS/Android project: the app embeds a Go HTTP server
 # compiled with `gomobile`. Codemagic machines ship Xcode, the Android
@@ -279,3 +281,73 @@ workflows:
         track: internal
         # Keep builds out of auto-rollout until you promote them in the console.
         submit_as_draft: true
+
+  # Manual only. No signing, bundled credentials or publishing.
+  ios-simulator:
+    name: iOS Simulator
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: "27.2"
+      vars:
+        EXPECTED_SIM_SDK: "27.2"
+    scripts: &simulator_scripts
+      - *install_go
+      - name: Build simulator packages
+        script: |
+          set -eu
+          export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
+          export GOMAXPROCS=4 GOFLAGS=-p=2
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          echo "Simulator SDK $sdk"
+          test "$sdk" = "$EXPECTED_SIM_SDK"
+          gomobile init
+          output="$PWD/simulator-artifacts"
+          mkdir -p "$output"
+          package() (
+            set -eu
+            ref=$1 version=$2 number=$3
+            if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
+              git fetch --no-tags --depth=1 origin "$ref:$ref"
+            fi
+            git rev-parse "$ref^{commit}"
+            work=$(mktemp -d)
+            git archive -o "$work/source.tar" "$ref"
+            cd "$work"
+            tar -xf source.tar
+            gomobile bind -trimpath -target=iossimulator/arm64 -iosversion=15.0 \
+              -ldflags="-s -w -X github.com/sartoopjj/thefeed/internal/version.Version=v$version" \
+              -o ios/Mobile.xcframework ./mobile
+            xcodebuild -project ios/Thefeed.xcodeproj -scheme Thefeed -jobs 2 \
+              -configuration Release -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath "$work/dd" ARCHS=arm64 \
+              MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$number" build
+            cd dd/Build/Products/Release-iphonesimulator
+            xcrun vtool -show-build Thefeed.app/Thefeed
+            zip -qry "$output/Thefeed-$version-$number-sdk$sdk.zip" Thefeed.app
+          )
+          case "$sdk" in
+            27.2)
+              package refs/tags/v0.45.0 0.45.0 1
+              package refs/tags/v0.46.1 0.46.1 2
+              package HEAD 0.46.1 3
+              ;;
+            26.5) package refs/tags/v0.45.0 0.45.0 4 ;;
+            *) exit 1 ;;
+          esac
+    artifacts:
+      - simulator-artifacts/*.zip
+
+  # Xcode 26.6 ships the iOS 26.5 SDK.
+  ios-simulator-26:
+    name: iOS Simulator (Xcode 26.6)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: "26.6"
+      vars:
+        EXPECTED_SIM_SDK: "26.5"
+    scripts: *simulator_scripts
+    artifacts:
+      - simulator-artifacts/*.zip

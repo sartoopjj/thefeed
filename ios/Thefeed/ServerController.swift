@@ -12,7 +12,7 @@ import UIKit
 /// start-on-foreground churn (a) cancelled in-progress work and (b) could
 /// leave two servers briefly writing profiles.json at once. On a genuine
 /// background *kill* (memory pressure / long background), iOS cold-launches
-/// the app and `AppDelegate` calls `start()` again from scratch.
+/// the app and `SceneDelegate` calls `start()` again from scratch.
 final class ServerController: ObservableObject {
     @Published private(set) var port: Int = 0
     // Per-launch HTTP Basic secret the local server requires. Handed to the
@@ -27,23 +27,9 @@ final class ServerController: ObservableObject {
     @Published private(set) var generation: Int = 0
 
     private var instance: MobileServer?
-    private var observers: [NSObjectProtocol] = []
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
 
-    init() {
-        let center = NotificationCenter.default
-        observers.append(center.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in self?.beginBackgroundGrace() })
-        observers.append(center.addObserver(
-            forName: UIApplication.willEnterForegroundNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in self?.endBackgroundGrace() })
-    }
-
     deinit {
-        observers.forEach(NotificationCenter.default.removeObserver)
         endBackgroundGrace()
         instance?.stop()
     }
@@ -52,14 +38,14 @@ final class ServerController: ObservableObject {
     // process is suspended, so a nearly-finished scan can complete instead of
     // freezing mid-flight. iOS grants only finite time — there is no API to
     // keep an HTTP server running in the background indefinitely.
-    private func beginBackgroundGrace() {
+    func beginBackgroundGrace() {
         endBackgroundGrace()
         bgTask = UIApplication.shared.beginBackgroundTask(withName: "thefeed.serverGrace") {
             [weak self] in self?.endBackgroundGrace()
         }
     }
 
-    private func endBackgroundGrace() {
+    func endBackgroundGrace() {
         if bgTask != .invalid {
             UIApplication.shared.endBackgroundTask(bgTask)
             bgTask = .invalid

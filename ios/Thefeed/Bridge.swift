@@ -76,10 +76,7 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let dark = (body["dark"] as? Bool) ?? true
         DispatchQueue.main.async { [weak self] in
             let style: UIUserInterfaceStyle = dark ? .dark : .light
-            let window = self?.webView?.window
-                ?? UIApplication.shared.windows.first(where: { $0.isKeyWindow })
-                ?? UIApplication.shared.windows.first
-            window?.overrideUserInterfaceStyle = style
+            self?.webView?.window?.overrideUserInterfaceStyle = style
         }
     }
 
@@ -236,10 +233,9 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     private func present(url: URL, save: Bool) {
         DispatchQueue.main.async { [weak self] in
-            // We run a non-scene UIKit lifecycle (see AppDelegate), so
-            // UIApplication.connectedScenes is empty — find the key window
-            // directly and walk to the top-most presented controller.
-            guard let top = Self.topViewController() else { return }
+            guard let webView = self?.webView,
+                  var top = webView.window?.rootViewController else { return }
+            while let presented = top.presentedViewController { top = presented }
             let vc: UIViewController
             if save {
                 // A save must offer "Save to Files". The share sheet does not
@@ -258,20 +254,9 @@ final class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 )
             }
             // iPad popover anchor.
-            vc.popoverPresentationController?.sourceView = self?.webView
+            vc.popoverPresentationController?.sourceView = webView
             top.present(vc, animated: true)
         }
-    }
-
-    private static func topViewController() -> UIViewController? {
-        let windows = UIApplication.shared.windows
-        let root = windows.first(where: { $0.isKeyWindow })?.rootViewController
-            ?? windows.first?.rootViewController
-        var top = root
-        while let presented = top?.presentedViewController {
-            top = presented
-        }
-        return top
     }
 
     private func safeName(_ s: String) -> String? {

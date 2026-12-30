@@ -1,10 +1,21 @@
 import XCTest
 import Mobile
+import UIKit
 
 final class ThefeedTests: XCTestCase {
+    @MainActor
+    func testAppLaunchesWithWindowScene() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.first)
+        let delegate = try XCTUnwrap(scene.delegate as? UIWindowSceneDelegate)
+        let window = try XCTUnwrap(delegate.window ?? nil)
+        XCTAssertTrue(window.windowScene === scene)
+        XCTAssertNotNil(window.rootViewController)
+    }
+
     func testRejectsEmptyDir() {
         var err: NSError?
-        let s = MobileNewServer("", &err)
+        let s = MobileNewServer("", 0, &err)
         XCTAssertNil(s)
         XCTAssertNotNil(err)
     }
@@ -17,23 +28,29 @@ final class ThefeedTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         var err: NSError?
-        guard let server = MobileNewServer(dir.path, &err) else {
+        guard let server = MobileNewServer(dir.path, 0, &err) else {
             XCTFail("start failed: \(err?.localizedDescription ?? "?")")
             return
         }
+        defer { server.stop() }
         XCTAssertGreaterThan(server.port(), 0)
 
         let url = URL(string: "http://127.0.0.1:\(server.port())/api/status")!
-        let exp = expectation(description: "status")
-        let task = URLSession.shared.dataTask(with: url) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse {
-                XCTAssertEqual(http.statusCode, 200)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let credentials = Data("thefeed:\(server.password())".utf8).base64EncodedString()
+        for authenticated in [false, true] {
+            var request = URLRequest(url: url, timeoutInterval: 8)
+            if authenticated {
+                request.setValue("Basic \(credentials)", forHTTPHeaderField: "Authorization")
             }
-            exp.fulfill()
+            let exp = expectation(description: "status authenticated=\(authenticated)")
+            session.dataTask(with: request) { _, response, error in
+                defer { exp.fulfill() }
+                XCTAssertNil(error)
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, authenticated ? 200 : 401)
+            }.resume()
+            wait(for: [exp], timeout: 10)
         }
-        task.resume()
-        wait(for: [exp], timeout: 10)
-
-        server.stop()
     }
 }
