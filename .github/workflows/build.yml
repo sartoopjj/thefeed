@@ -500,8 +500,8 @@ jobs:
             [![Google Play](https://img.shields.io/badge/Google%20Play-Install-3DDC84?style=for-the-badge&logo=googleplay&logoColor=white)](https://play.google.com/store/apps/details?id=com.thefeed.android)
             [![TestFlight](https://img.shields.io/badge/iOS-TestFlight%20beta-0D96F6?style=for-the-badge&logo=apple&logoColor=white)](https://testflight.apple.com/join/J6bfxDdZ)
 
-            Android and iOS install and update themselves through the store.
-            Every other platform downloads from the table below.
+            Google Play and TestFlight may still offer an earlier version.
+            For this exact release, use the downloads below.
 
             ## Downloads
 
@@ -525,7 +525,7 @@ jobs:
             | iOS / iPadOS | TestFlight (**easiest — installs in one tap**) | [Join the TestFlight beta - نصب آسان روی آیفون](https://testflight.apple.com/join/J6bfxDdZ) |
             | iOS (unsigned) | universal `.ipa` | [thefeed-ios-${{ github.ref_name }}-unsigned.ipa](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/thefeed-ios-${{ github.ref_name }}-unsigned.ipa) |
 
-            **iOS / iPadOS (preview, iOS 14+):** the easiest install is the public [TestFlight beta](https://testflight.apple.com/join/J6bfxDdZ) — one tap, no computer needed. Otherwise the `.ipa` below is unsigned: re-sign it with your own Apple ID and provisioning profile (AltStore, Sideloadly, or `xcrun altool`). The `.ipa` will not install directly from a download.
+            **iOS / iPadOS 15+** — Install via [TestFlight](https://testflight.apple.com/join/J6bfxDdZ) or sign the unsigned `.ipa` from the table above with your own Apple ID using AltStore or Sideloadly.
 
             **macOS `.dmg` (preview, macOS 11+):** universal binary (Intel + Apple Silicon), unsigned. After dragging Thefeed.app into Applications, the first launch needs right-click → Open, or run `xattr -dr com.apple.quarantine /Applications/Thefeed.app` to clear Gatekeeper. CLI users can still grab the bare `thefeed-server` / `thefeed-client` binaries above.
 
